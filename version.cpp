@@ -197,6 +197,20 @@ static UINT MapSpeakerChar(UINT uChar) {
         case 0x819E: return 0xA1DE; // ◇ -> ◇
         case 0x819C: return 0xA1DC; // ● -> ●
         case 0x819B: return 0xA1DB; // ○ -> ○
+        case 0x8179: return 0xA1BC; // 【 (걓) -> 【
+        case 0x817A: return 0xA1BD; // 】 (걕) -> 】
+        case 0x8175: return 0xA1B8; // 「 (걏) -> 「
+        case 0x8176: return 0xA1B9; // 」 (걐) -> 」
+        case 0x8177: return 0xA1BA; // 『 (걑) -> 『
+        case 0x8178: return 0xA1BB; // 』 (걒) -> 』
+        case 0x8169: return 0xA3A8; // （ -> （
+        case 0x816A: return 0xA3A9; // ） -> ）
+        case 0x816D: return 0xA3DB; // ［ -> ［
+        case 0x816E: return 0xA3DD; // ］ -> ］
+        case 0x8173: return 0xA1B6; // 《 -> 《
+        case 0x8174: return 0xA1B7; // 》 -> 》
+        case 0x8171: return 0xA1B4; // 〈 -> 〈
+        case 0x8172: return 0xA1B5; // 〉 -> 〉
         default:     return uChar;
     }
 }

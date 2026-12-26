@@ -1,14 +1,20 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#include <cstring>
-#include <cctype>
-#include <cwctype>
+#include <string.h>
 
 // CP949 encoded constants (avoids compiler encoding issues)
 static const char*    kKoreanFont  = "\xb1\xbc\xb8\xb2"; // "굴림"
 static const char*    kWindowTitle = "\xbe\xd6\xbf\xe5\xc0\xc7\x20\xc7\xd1\xb0\xa1\xbf\xee\xb5\xa5\x2c\x20\xc0\xbd\xb0\xfa\x20\xbe\xe7\xc0\xc7\x20\xc5\xeb\xb0\xee\x20\x5b\xc7\xd1\xb1\xdb\xc6\xd0\xc4\xa1\x5d";
 static const char*    kSaveFolderA = "HANINYOU";
 static const wchar_t* kSaveFolderW = L"HANINYOU";
+
+static char ToLowerA(char c) {
+    return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+}
+
+static wchar_t ToLowerW(wchar_t c) {
+    return (c >= L'A' && c <= L'Z') ? (wchar_t)(c + 32) : c;
+}
 
 // ---- 1. 원본 version.dll 프록시 (verorig.dll 우선, 없으면 SysWOW64\version.dll) ----
 static HMODULE g_realVer = nullptr;
@@ -63,11 +69,11 @@ struct InlineHook {
         target = (BYTE*)fn;
         DWORD oldProt;
         VirtualProtect(target, 5, PAGE_EXECUTE_READWRITE, &oldProt);
-        std::memcpy(orig, target, 5);
+        memcpy(orig, target, 5);
         jmp[0] = 0xE9;
         DWORD rel = (DWORD)((BYTE*)detour - (target + 5));
-        std::memcpy(jmp + 1, &rel, 4);
-        std::memcpy(target, jmp, 5);
+        memcpy(jmp + 1, &rel, 4);
+        memcpy(target, jmp, 5);
         FlushInstructionCache(GetCurrentProcess(), target, 5);
         VirtualProtect(target, 5, oldProt, &oldProt);
     }
@@ -75,7 +81,7 @@ struct InlineHook {
     void Patch(bool enable) {
         DWORD oldProt;
         VirtualProtect(target, 5, PAGE_EXECUTE_READWRITE, &oldProt);
-        std::memcpy(target, enable ? jmp : orig, 5);
+        memcpy(target, enable ? jmp : orig, 5);
         FlushInstructionCache(GetCurrentProcess(), target, 5);
         VirtualProtect(target, 5, oldProt, &oldProt);
     }
@@ -105,9 +111,9 @@ static bool RedirectSavePathA(const char* src, char* dst, size_t dstSize, bool e
     const char* found = nullptr;
     while (*p) {
         if ((p[0] == '\\' || p[0] == '/') &&
-            std::tolower((unsigned char)p[1]) == 'a' &&
-            std::tolower((unsigned char)p[2]) == 'i' &&
-            std::tolower((unsigned char)p[3]) == 'l' &&
+            ToLowerA(p[1]) == 'a' &&
+            ToLowerA(p[2]) == 'i' &&
+            ToLowerA(p[3]) == 'l' &&
             (p[4] == '\\' || p[4] == '/')) {
             found = p + 5;
             break;
@@ -127,18 +133,18 @@ static bool RedirectSavePathA(const char* src, char* dst, size_t dstSize, bool e
     if (!needsRedirect) return false;
 
     size_t prefixLen = (size_t)(found - src);
-    size_t folderLen = std::strlen(kSaveFolderA);
-    size_t tailLen   = std::strlen(segEnd);
+    size_t folderLen = (size_t)lstrlenA(kSaveFolderA);
+    size_t tailLen   = (size_t)lstrlenA(segEnd);
     if (prefixLen + folderLen + tailLen + 1 > dstSize) return false;
 
-    std::memcpy(dst, src, prefixLen);
-    std::memcpy(dst + prefixLen, kSaveFolderA, folderLen);
-    std::memcpy(dst + prefixLen + folderLen, segEnd, tailLen + 1);
+    memcpy(dst, src, prefixLen);
+    memcpy(dst + prefixLen, kSaveFolderA, folderLen);
+    memcpy(dst + prefixLen + folderLen, segEnd, tailLen + 1);
 
     if (ensureDir) {
         char dirBuf[MAX_PATH];
-        std::memcpy(dirBuf, src, prefixLen);
-        std::memcpy(dirBuf + prefixLen, kSaveFolderA, folderLen);
+        memcpy(dirBuf, src, prefixLen);
+        memcpy(dirBuf + prefixLen, kSaveFolderA, folderLen);
         dirBuf[prefixLen + folderLen] = '\0';
         CreateDirectoryA(dirBuf, nullptr);
     }
@@ -151,9 +157,9 @@ static bool RedirectSavePathW(const wchar_t* src, wchar_t* dst, size_t dstChars,
     const wchar_t* found = nullptr;
     while (*p) {
         if ((p[0] == L'\\' || p[0] == L'/') &&
-            std::towlower(p[1]) == L'a' &&
-            std::towlower(p[2]) == L'i' &&
-            std::towlower(p[3]) == L'l' &&
+            ToLowerW(p[1]) == L'a' &&
+            ToLowerW(p[2]) == L'i' &&
+            ToLowerW(p[3]) == L'l' &&
             (p[4] == L'\\' || p[4] == L'/')) {
             found = p + 5;
             break;
@@ -172,18 +178,18 @@ static bool RedirectSavePathW(const wchar_t* src, wchar_t* dst, size_t dstChars,
     if (!needsRedirect) return false;
 
     size_t prefixLen = (size_t)(found - src);
-    size_t folderLen = std::wcslen(kSaveFolderW);
-    size_t tailLen   = std::wcslen(segEnd);
+    size_t folderLen = (size_t)lstrlenW(kSaveFolderW);
+    size_t tailLen   = (size_t)lstrlenW(segEnd);
     if (prefixLen + folderLen + tailLen + 1 > dstChars) return false;
 
-    std::memcpy(dst, src, prefixLen * sizeof(wchar_t));
-    std::memcpy(dst + prefixLen, kSaveFolderW, folderLen * sizeof(wchar_t));
-    std::memcpy(dst + prefixLen + folderLen, segEnd, (tailLen + 1) * sizeof(wchar_t));
+    memcpy(dst, src, prefixLen * sizeof(wchar_t));
+    memcpy(dst + prefixLen, kSaveFolderW, folderLen * sizeof(wchar_t));
+    memcpy(dst + prefixLen + folderLen, segEnd, (tailLen + 1) * sizeof(wchar_t));
 
     if (ensureDir) {
         wchar_t dirBuf[MAX_PATH];
-        std::memcpy(dirBuf, src, prefixLen * sizeof(wchar_t));
-        std::memcpy(dirBuf + prefixLen, kSaveFolderW, folderLen * sizeof(wchar_t));
+        memcpy(dirBuf, src, prefixLen * sizeof(wchar_t));
+        memcpy(dirBuf + prefixLen, kSaveFolderW, folderLen * sizeof(wchar_t));
         dirBuf[prefixLen + folderLen] = L'\0';
         CreateDirectoryW(dirBuf, nullptr);
     }

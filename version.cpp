@@ -82,6 +82,7 @@ struct InlineHook {
 };
 
 static InlineHook g_hCreateFontA, g_hCreateFontIndirectA, g_hGetGlyphOutlineA;
+static InlineHook g_hTextOutA, g_hExtTextOutA, g_hDrawTextA;
 static InlineHook g_hCreateWindowExA, g_hMessageBoxA;
 static InlineHook g_hMB2WC, g_hIsDBCS;
 static InlineHook g_hCreateFileA, g_hCreateFileW;
@@ -200,7 +201,7 @@ static UINT MapSpeakerChar(UINT uChar) {
     }
 }
 
-// ---- 5. 강제 종료 우회 (X / Alt+F4 / 종료 오류 팝업 즉시 종료) ----
+// ---- 5. 강제 종료 우회 (X / Alt+F4 / 終了(E) 시에만 즉시 종료) ----
 static LRESULT CALLBACK Hook_WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_CLOSE || msg == WM_DESTROY || (msg == WM_SYSCOMMAND && (wp & 0xFFF0) == SC_CLOSE)) {
         ExitProcess(0);
@@ -210,10 +211,6 @@ static LRESULT CALLBACK Hook_WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
 
 using MessageBoxA_t = int(WINAPI*)(HWND,LPCSTR,LPCSTR,UINT);
 static int WINAPI Hook_MessageBoxA(HWND hWnd, LPCSTR lpText, LPCSTR lpCaption, UINT uType) {
-    // 종료 시 뜨는 MB_RETRYCANCEL(다시 시도/취소) 오류 팝업 차단 후 즉시 종료
-    if ((uType & 0x0F) == MB_RETRYCANCEL) {
-        ExitProcess(0);
-    }
     EnterCriticalSection(&g_hMessageBoxA.cs);
     g_hMessageBoxA.Patch(false);
     int r = ((MessageBoxA_t)g_hMessageBoxA.target)(hWnd, lpText, lpCaption, uType);
@@ -259,6 +256,66 @@ static DWORD WINAPI Hook_GetGlyphOutlineA(HDC hdc,UINT uChar,UINT fuFormat,LPGLY
     DWORD r = ((GetGlyphOutlineA_t)g_hGetGlyphOutlineA.target)(hdc,uChar,fuFormat,lpgm,cjBuffer,pvBuffer,lpmat2);
     g_hGetGlyphOutlineA.Patch(true);
     LeaveCriticalSection(&g_hGetGlyphOutlineA.cs);
+    return r;
+}
+
+
+// 세이브/로드 빈 슬롯 문구 교체 ("--/-- --:-- ..." -> "--/-- --:--  데이터 없음")
+static const char* kEmptySlotReplace = "--/-- --:--  \xb5\xa5\xc0\xcc\xc5\xcd\x20\xbe\xf8\xc0\xbd";
+static bool MaybeReplaceEmptySlot(LPCSTR src, int len, char* dst, int dstSize, int* outLen) {
+    if (!src || len <= 0) return false;
+    int copyLen = (len < 250) ? len : 250;
+    char tmp[256];
+    memcpy(tmp, src, (size_t)copyLen);
+    tmp[copyLen] = '\0';
+    if (strstr(tmp, "--/-- --:--") != nullptr) {
+        int rlen = lstrlenA(kEmptySlotReplace);
+        if (rlen < dstSize) {
+            memcpy(dst, kEmptySlotReplace, (size_t)rlen + 1);
+            if (outLen) *outLen = rlen;
+            return true;
+        }
+    }
+    return false;
+}
+
+using TextOutA_t = BOOL(WINAPI*)(HDC,int,int,LPCSTR,int);
+static BOOL WINAPI Hook_TextOutA(HDC hdc, int x, int y, LPCSTR str, int len) {
+    char buf[256];
+    int newLen = len;
+    LPCSTR use = MaybeReplaceEmptySlot(str, len, buf, sizeof(buf), &newLen) ? buf : str;
+    EnterCriticalSection(&g_hTextOutA.cs);
+    g_hTextOutA.Patch(false);
+    BOOL r = ((TextOutA_t)g_hTextOutA.target)(hdc, x, y, use, newLen);
+    g_hTextOutA.Patch(true);
+    LeaveCriticalSection(&g_hTextOutA.cs);
+    return r;
+}
+
+using ExtTextOutA_t = BOOL(WINAPI*)(HDC,int,int,UINT,const RECT*,LPCSTR,UINT,const INT*);
+static BOOL WINAPI Hook_ExtTextOutA(HDC hdc, int x, int y, UINT opts, const RECT* lprect, LPCSTR str, UINT len, const INT* lpDx) {
+    char buf[256];
+    int newLen = (int)len;
+    bool replaced = MaybeReplaceEmptySlot(str, (int)len, buf, sizeof(buf), &newLen);
+    EnterCriticalSection(&g_hExtTextOutA.cs);
+    g_hExtTextOutA.Patch(false);
+    BOOL r = ((ExtTextOutA_t)g_hExtTextOutA.target)(hdc, x, y, opts, lprect, replaced ? buf : str, replaced ? (UINT)newLen : len, replaced ? nullptr : lpDx);
+    g_hExtTextOutA.Patch(true);
+    LeaveCriticalSection(&g_hExtTextOutA.cs);
+    return r;
+}
+
+using DrawTextA_t = int(WINAPI*)(HDC,LPCSTR,int,LPRECT,UINT);
+static int WINAPI Hook_DrawTextA(HDC hdc, LPCSTR str, int len, LPRECT lprc, UINT fmt) {
+    char buf[256];
+    int actualLen = (len < 0 && str) ? lstrlenA(str) : len;
+    int newLen = len;
+    bool replaced = MaybeReplaceEmptySlot(str, actualLen, buf, sizeof(buf), &newLen);
+    EnterCriticalSection(&g_hDrawTextA.cs);
+    g_hDrawTextA.Patch(false);
+    int r = ((DrawTextA_t)g_hDrawTextA.target)(hdc, replaced ? buf : str, replaced ? newLen : len, lprc, fmt);
+    g_hDrawTextA.Patch(true);
+    LeaveCriticalSection(&g_hDrawTextA.cs);
     return r;
 }
 
@@ -523,12 +580,15 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
             g_hCreateFontA.Install((void*)GetProcAddress(gdi, "CreateFontA"), (void*)Hook_CreateFontA);
             g_hCreateFontIndirectA.Install((void*)GetProcAddress(gdi, "CreateFontIndirectA"), (void*)Hook_CreateFontIndirectA);
             g_hGetGlyphOutlineA.Install((void*)GetProcAddress(gdi, "GetGlyphOutlineA"), (void*)Hook_GetGlyphOutlineA);
+            g_hTextOutA.Install((void*)GetProcAddress(gdi, "TextOutA"), (void*)Hook_TextOutA);
+            g_hExtTextOutA.Install((void*)GetProcAddress(gdi, "ExtTextOutA"), (void*)Hook_ExtTextOutA);
         }
         HMODULE u32 = GetModuleHandleA("user32.dll");
         if (!u32) u32 = LoadLibraryA("user32.dll");
         if (u32) {
             g_hCreateWindowExA.Install((void*)GetProcAddress(u32, "CreateWindowExA"), (void*)Hook_CreateWindowExA);
             g_hMessageBoxA.Install((void*)GetProcAddress(u32, "MessageBoxA"), (void*)Hook_MessageBoxA);
+            g_hDrawTextA.Install((void*)GetProcAddress(u32, "DrawTextA"), (void*)Hook_DrawTextA);
         }
         HMODULE k32 = GetModuleHandleA("kernel32.dll");
         if (k32) {

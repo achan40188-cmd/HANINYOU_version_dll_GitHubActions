@@ -27,8 +27,8 @@ static FARPROC GetRealProc(const char* name) {
 #define FWD_DEF(ret, name, params, args) \
     extern "C" ret WINAPI name params { \
         using Fn = ret(WINAPI*) params; \
-        static Fn fn = (Fn)GetRealProc(#name); \
-        return fn ? fn args : (ret)0; \
+        static Fn real_fn = (Fn)GetRealProc(#name); \
+        return real_fn ? real_fn args : (ret)0; \
     }
 
 FWD_DEF(BOOL,  GetFileVersionInfoA,       (LPCSTR f, DWORD h, DWORD l, LPVOID d), (f, h, l, d))

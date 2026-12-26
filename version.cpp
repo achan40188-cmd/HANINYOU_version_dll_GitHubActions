@@ -11,6 +11,47 @@ static const char*    kWindowTitle  = "\xbe\xd6\xbf\xe5\xc0\xc7 \xc7\xd1\xb0\xa1
 static const char*    kSaveFolderA  = "HANINYOU";
 static const wchar_t* kSaveFolderW  = L"HANINYOU";
 
+// ---- 0. 화자명 출력 치환 테이블 (Shift-JIS -> CP949) ----
+struct NamePair {
+    const char* jp;
+    int         jpLen;
+    const char* ko;
+    int         koLen;
+};
+
+static const NamePair kSpeakerNames[] = {
+    { "\x81\x79\x8d\xb9\x97\x85\x81\x7a", 8, "\xa1\xbc\xbb\xe7\xb6\xf3\xa1\xbd", 8 },         // 【沙羅】 -> 【사라】
+    { "\x81\x79\xe4\x9d\x97\x98\x81\x7a", 8, "\xa1\xbc\xb8\xb6\xb8\xae\xa1\xbd", 8 },         // 【茉利】 -> 【마리】
+    { "\x81\x79\xe4\x9d\xe4\xbb\x81\x7a", 8, "\xa1\xbc\xb8\xb6\xb8\xae\xa1\xbd", 8 },         // 【茉莉】 -> 【마리】
+    { "\x81\x79\x88\xa8\x81\x7a", 6, "\xa1\xbc\xbe\xc6\xbf\xc0\xc0\xcc\xa1\xbd", 10 },        // 【葵】 -> 【아오이】
+    { "\x81\x79\x82\xb3\x82\xad\x82\xe7\x81\x7a", 10, "\xa1\xbc\xbb\xe7\xc4\xed\xb6\xf3\xa1\xbd", 10 }, // 【さくら】 -> 【사쿠라】
+    { "\x81\x79\x8d\x81\x90\x44\x97\x9d\x81\x7a", 10, "\xa1\xbc\xc4\xab\xbf\xc0\xb8\xae\xa1\xbd", 10 }, // 【香織理】 -> 【카오리】
+    { "\x81\x79\x95\x53\x8d\x87\x81\x7a", 8, "\xa1\xbc\xc0\xaf\xb8\xae\xa1\xbd", 8 },         // 【百合】 -> 【유리】
+    { "\x81\x79\x8e\xe7\x81\x7a", 6, "\xa1\xbc\xb8\xb6\xb8\xf0\xb7\xe7\xa1\xbd", 10 },        // 【守】 -> 【마모루】
+    { "\x8d\xb9\x97\x85", 4, "\xbb\xe7\xb6\xf3", 4 },                                         // 沙羅 -> 사라
+    { "\xe4\x9d\x97\x98", 4, "\xb8\xb6\xb8\xae", 4 },                                         // 茉利 -> 마리
+    { "\xe4\x9d\xe4\xbb", 4, "\xb8\xb6\xb8\xae", 4 },                                         // 茉莉 -> 마리
+    { "\x88\xa8", 2, "\xbe\xc6\xbf\xc0\xc0\xcc", 6 },                                         // 葵 -> 아오이
+    { "\x82\xb3\x82\xad\x82\xe7", 6, "\xbb\xe7\xc4\xed\xb6\xf3", 6 },                         // さくら -> 사쿠라
+    { "\x8d\x81\x90\x44\x97\x9d", 6, "\xc4\xab\xbf\xc0\xb8\xae", 6 },                         // 香織理 -> 카오리
+    { "\x95\x53\x8d\x87", 4, "\xc0\xaf\xb8\xae", 4 },                                         // 百合 -> 유리
+    { "\x8e\xe7", 2, "\xb8\xb6\xb8\xf0\xb7\xe7", 6 },                                         // 守 -> 마모루
+};
+
+static int ReplaceSpeakerNameA(const char* src, int len, char* dst, int dstCap) {
+    if (!src || len <= 0 || len > 512) return -1;
+    // 빠른 전체 일치 확인 (대부분의 화자명 출력 호출은 단일 문자열)
+    for (const auto& pair : kSpeakerNames) {
+        if (len == pair.jpLen && std::memcmp(src, pair.jp, pair.jpLen) == 0) {
+            if (pair.koLen >= dstCap) return -1;
+            std::memcpy(dst, pair.ko, pair.koLen);
+            dst[pair.koLen] = '\0';
+            return pair.koLen;
+        }
+    }
+    return -1;
+}
+
 // ---- 1. 원본 version.dll 프록시 (verorig.dll 우선, 없으면 SysWOW64\version.dll) ----
 static HMODULE g_realVer = nullptr;
 
@@ -83,6 +124,8 @@ struct InlineHook {
 
 static InlineHook g_hCreateFontA;
 static InlineHook g_hCreateFontIndirectA;
+static InlineHook g_hTextOutA;
+static InlineHook g_hExtTextOutA;
 static InlineHook g_hCreateWindowExA;
 static InlineHook g_hMB2WC;
 static InlineHook g_hIsDBCS;
@@ -217,6 +260,30 @@ static HFONT WINAPI Hook_CreateFontIndirectA(const LOGFONTA* lplf) {
     return r;
 }
 
+using TextOutA_t = BOOL(WINAPI*)(HDC, int, int, LPCSTR, int);
+static BOOL WINAPI Hook_TextOutA(HDC hdc, int x, int y, LPCSTR str, int len) {
+    char buf[64];
+    int newLen = ReplaceSpeakerNameA(str, len, buf, sizeof(buf));
+    EnterCriticalSection(&g_hTextOutA.cs);
+    g_hTextOutA.Patch(false);
+    BOOL r = ((TextOutA_t)g_hTextOutA.target)(hdc, x, y, newLen >= 0 ? buf : str, newLen >= 0 ? newLen : len);
+    g_hTextOutA.Patch(true);
+    LeaveCriticalSection(&g_hTextOutA.cs);
+    return r;
+}
+
+using ExtTextOutA_t = BOOL(WINAPI*)(HDC, int, int, UINT, const RECT*, LPCSTR, UINT, const INT*);
+static BOOL WINAPI Hook_ExtTextOutA(HDC hdc, int x, int y, UINT opts, const RECT* lprect, LPCSTR str, UINT len, const INT* dx) {
+    char buf[64];
+    int newLen = (opts & ETO_GLYPH_INDEX) ? -1 : ReplaceSpeakerNameA(str, (int)len, buf, sizeof(buf));
+    EnterCriticalSection(&g_hExtTextOutA.cs);
+    g_hExtTextOutA.Patch(false);
+    BOOL r = ((ExtTextOutA_t)g_hExtTextOutA.target)(hdc, x, y, opts, lprect, newLen >= 0 ? buf : str, newLen >= 0 ? (UINT)newLen : len, newLen >= 0 ? nullptr : dx);
+    g_hExtTextOutA.Patch(true);
+    LeaveCriticalSection(&g_hExtTextOutA.cs);
+    return r;
+}
+
 using CreateWindowExA_t = HWND(WINAPI*)(DWORD,LPCSTR,LPCSTR,DWORD,int,int,int,int,HWND,HMENU,HINSTANCE,LPVOID);
 static HWND WINAPI Hook_CreateWindowExA(
     DWORD ex, LPCSTR cls, LPCSTR name, DWORD style,
@@ -333,6 +400,8 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
         if (gdi) {
             if (auto p = GetProcAddress(gdi, "CreateFontA"))         g_hCreateFontA.Install((void*)p, (void*)Hook_CreateFontA);
             if (auto p = GetProcAddress(gdi, "CreateFontIndirectA")) g_hCreateFontIndirectA.Install((void*)p, (void*)Hook_CreateFontIndirectA);
+            if (auto p = GetProcAddress(gdi, "TextOutA"))            g_hTextOutA.Install((void*)p, (void*)Hook_TextOutA);
+            if (auto p = GetProcAddress(gdi, "ExtTextOutA"))         g_hExtTextOutA.Install((void*)p, (void*)Hook_ExtTextOutA);
         }
         HMODULE u32 = GetModuleHandleA("user32.dll");
         if (!u32) u32 = LoadLibraryA("user32.dll");

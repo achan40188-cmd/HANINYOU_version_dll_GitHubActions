@@ -1,0 +1,25 @@
+name: Build version.dll (x86)
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup MSVC x86
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x86
+
+      - name: Compile version.dll
+        run: cl /LD /O2 /MT version.cpp /link /DEF:version.def /OUT:version.dll gdi32.lib user32.lib
+
+      - name: Upload version.dll
+        uses: actions/upload-artifact@v4
+        with:
+          name: HANINYOU-version-dll
+          path: version.dll

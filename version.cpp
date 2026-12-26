@@ -279,9 +279,21 @@ static UINT FilterGlyphChar(UINT uChar, bool advance) {
             return mapped;
         }
     }
-    // 2. "--/-- --:--" 히스토리 갱신
+    // 2. "--/-- --:--" 히스토리 갱신 (반각 + 전각 Shift-JIS/CP949 기호 모두 지원)
     if (advance) {
-        char ch = (uChar >= 0x20 && uChar <= 0x7E) ? (char)uChar : '?';
+        char ch = '?';
+        if (uChar >= 0x20 && uChar <= 0x7E) {
+            ch = (char)uChar;
+        } else if (uChar == 0x817C || uChar == 0x815C || uChar == 0x815D || uChar == 0x815B ||
+                   uChar == 0x849F || uChar == 0x84AA || uChar == 0xA3AD || uChar == 0xA1AA || uChar == 0xA6A1) {
+            ch = '-';
+        } else if (uChar == 0x815E || uChar == 0xA3AF) {
+            ch = '/';
+        } else if (uChar == 0x8146 || uChar == 0xA3BA) {
+            ch = ':';
+        } else if (uChar == 0x8140 || uChar == 0xA1A1) {
+            ch = ' ';
+        }
         memmove(g_glyphHist, g_glyphHist + 1, 10);
         g_glyphHist[10] = ch;
         g_glyphHist[11] = '\0';

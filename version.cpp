@@ -40,7 +40,6 @@ static const NamePair kSpeakerNames[] = {
 
 static int ReplaceSpeakerNameA(const char* src, int len, char* dst, int dstCap) {
     if (!src || len <= 0 || len > 512) return -1;
-    // 빠른 전체 일치 확인 (대부분의 화자명 출력 호출은 단일 문자열)
     for (const auto& pair : kSpeakerNames) {
         if (len == pair.jpLen && std::memcmp(src, pair.jp, pair.jpLen) == 0) {
             if (pair.koLen >= dstCap) return -1;
@@ -50,6 +49,25 @@ static int ReplaceSpeakerNameA(const char* src, int len, char* dst, int dstCap) 
         }
     }
     return -1;
+}
+
+static UINT MapSpeakerChar(UINT ch) {
+    switch (ch) {
+        case 0x8DB9: return 0xBBE7; // 沙 -> 사
+        case 0x9785: return 0xB6F3; // 羅 -> 라
+        case 0xE49D: return 0xB8B6; // 茉 -> 마
+        case 0x9798: return 0xB8AE; // 利 -> 리
+        case 0xE4BB: return 0xB8AE; // 莉 -> 리
+        case 0x8D81: return 0xC4AB; // 香 -> 카
+        case 0x9044: return 0xBFC0; // 織 -> 오
+        case 0x979D: return 0xB8AE; // 理 -> 리
+        case 0x9553: return 0xC0AF; // 百 -> 유
+        case 0x8D87: return 0xB8AE; // 合 -> 리
+        case 0x82B3: return 0xBBE7; // さ -> 사
+        case 0x82AD: return 0xC4ED; // く -> 쿠
+        case 0x82E7: return 0xB6F3; // ら -> 라
+        default:     return ch;
+    }
 }
 
 // ---- 1. 원본 version.dll 프록시 (verorig.dll 우선, 없으면 SysWOW64\version.dll) ----
@@ -126,6 +144,7 @@ static InlineHook g_hCreateFontA;
 static InlineHook g_hCreateFontIndirectA;
 static InlineHook g_hTextOutA;
 static InlineHook g_hExtTextOutA;
+static InlineHook g_hGetGlyphOutlineA;
 static InlineHook g_hCreateWindowExA;
 static InlineHook g_hMB2WC;
 static InlineHook g_hIsDBCS;
@@ -284,6 +303,19 @@ static BOOL WINAPI Hook_ExtTextOutA(HDC hdc, int x, int y, UINT opts, const RECT
     return r;
 }
 
+using GetGlyphOutlineA_t = DWORD(WINAPI*)(HDC, UINT, UINT, LPGLYPHMETRICS, DWORD, LPVOID, const MAT2*);
+static DWORD WINAPI Hook_GetGlyphOutlineA(
+    HDC hdc, UINT uChar, UINT fuFormat, LPGLYPHMETRICS lpgm, DWORD cjBuffer, LPVOID pvBuffer, const MAT2* lpmat2)
+{
+    uChar = MapSpeakerChar(uChar);
+    EnterCriticalSection(&g_hGetGlyphOutlineA.cs);
+    g_hGetGlyphOutlineA.Patch(false);
+    DWORD r = ((GetGlyphOutlineA_t)g_hGetGlyphOutlineA.target)(hdc, uChar, fuFormat, lpgm, cjBuffer, pvBuffer, lpmat2);
+    g_hGetGlyphOutlineA.Patch(true);
+    LeaveCriticalSection(&g_hGetGlyphOutlineA.cs);
+    return r;
+}
+
 using CreateWindowExA_t = HWND(WINAPI*)(DWORD,LPCSTR,LPCSTR,DWORD,int,int,int,int,HWND,HMENU,HINSTANCE,LPVOID);
 static HWND WINAPI Hook_CreateWindowExA(
     DWORD ex, LPCSTR cls, LPCSTR name, DWORD style,
@@ -402,6 +434,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
             if (auto p = GetProcAddress(gdi, "CreateFontIndirectA")) g_hCreateFontIndirectA.Install((void*)p, (void*)Hook_CreateFontIndirectA);
             if (auto p = GetProcAddress(gdi, "TextOutA"))            g_hTextOutA.Install((void*)p, (void*)Hook_TextOutA);
             if (auto p = GetProcAddress(gdi, "ExtTextOutA"))         g_hExtTextOutA.Install((void*)p, (void*)Hook_ExtTextOutA);
+            if (auto p = GetProcAddress(gdi, "GetGlyphOutlineA"))    g_hGetGlyphOutlineA.Install((void*)p, (void*)Hook_GetGlyphOutlineA);
         }
         HMODULE u32 = GetModuleHandleA("user32.dll");
         if (!u32) u32 = LoadLibraryA("user32.dll");

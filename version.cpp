@@ -248,9 +248,55 @@ static HFONT WINAPI Hook_CreateFontIndirectA(const LOGFONTA* lplf) {
     return r;
 }
 
+// 세이브/로드 빈 슬롯 감지용 11글자 링 버퍼 ("--/-- --:--" 직후 깨진 문구 -> "빈슬롯")
+static char g_glyphHist[12] = {};
+static int  g_emptyIdx = -1;
+static bool g_emptyStarted = false;
+
+static UINT PeekEmptySlotReplacement(UINT uChar, int idx, bool started) {
+    if (idx < 0) return uChar;
+    if (uChar == ' ' || uChar == 0x8140 || uChar == 0xA1A1) return 0x0020;
+    if (!started && (uChar >= '0' && uChar <= '9')) return uChar;
+    static const UINT kRep[3] = { 0xBAF3, 0xBDBD, 0xB7D4 }; // 빈, 슬, 롯
+    if (idx < 3) return kRep[idx];
+    return 0x0020;
+}
+
+static UINT FilterGlyphChar(UINT uChar, bool advance) {
+    // 1. 빈 슬롯 문구 상태 처리
+    if (g_emptyIdx >= 0) {
+        if ((uChar >= '0' && uChar <= '9') || uChar == '/' || uChar == ':') {
+            if (advance) { g_emptyIdx = -1; g_emptyStarted = false; }
+        } else {
+            UINT mapped = PeekEmptySlotReplacement(uChar, g_emptyIdx, g_emptyStarted);
+            if (advance) {
+                if (uChar != ' ' && uChar != 0x8140 && uChar != 0xA1A1) {
+                    g_emptyStarted = true;
+                    g_emptyIdx++;
+                    if (g_emptyIdx >= 10) { g_emptyIdx = -1; g_emptyStarted = false; }
+                }
+            }
+            return mapped;
+        }
+    }
+    // 2. "--/-- --:--" 히스토리 갱신
+    if (advance) {
+        char ch = (uChar >= 0x20 && uChar <= 0x7E) ? (char)uChar : '?';
+        memmove(g_glyphHist, g_glyphHist + 1, 10);
+        g_glyphHist[10] = ch;
+        g_glyphHist[11] = '\0';
+        if (strcmp(g_glyphHist, "--/-- --:--") == 0) {
+            g_emptyIdx = 0;
+            g_emptyStarted = false;
+        }
+    }
+    return MapSpeakerChar(uChar);
+}
+
 using GetGlyphOutlineA_t = DWORD(WINAPI*)(HDC,UINT,UINT,LPGLYPHMETRICS,DWORD,LPVOID,const MAT2*);
 static DWORD WINAPI Hook_GetGlyphOutlineA(HDC hdc,UINT uChar,UINT fuFormat,LPGLYPHMETRICS lpgm,DWORD cjBuffer,LPVOID pvBuffer,const MAT2* lpmat2) {
-    uChar = MapSpeakerChar(uChar);
+    bool isDraw = (cjBuffer > 0 && pvBuffer != nullptr);
+    uChar = FilterGlyphChar(uChar, isDraw);
     EnterCriticalSection(&g_hGetGlyphOutlineA.cs);
     g_hGetGlyphOutlineA.Patch(false);
     DWORD r = ((GetGlyphOutlineA_t)g_hGetGlyphOutlineA.target)(hdc,uChar,fuFormat,lpgm,cjBuffer,pvBuffer,lpmat2);

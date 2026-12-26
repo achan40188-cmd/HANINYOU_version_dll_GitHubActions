@@ -190,6 +190,12 @@ static UINT MapSpeakerChar(UINT uChar) {
         case 0x82B3: return 0xBBE7; // さ -> 사
         case 0x82AD: return 0xC4ED; // く -> 쿠
         case 0x82E7: return 0xB6F3; // ら -> 라
+        case 0x81A5: return 0xA1E5; // ▼ (겈) -> ▼
+        case 0x81A4: return 0xA1E4; // ▽ -> ▽
+        case 0x819F: return 0xA1DF; // ◆ -> ◆
+        case 0x819E: return 0xA1DE; // ◇ -> ◇
+        case 0x819C: return 0xA1DC; // ● -> ●
+        case 0x819B: return 0xA1DB; // ○ -> ○
         default:     return uChar;
     }
 }

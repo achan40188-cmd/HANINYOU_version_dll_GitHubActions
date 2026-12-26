@@ -2,11 +2,14 @@
 #include <windows.h>
 #include <cstring>
 #include <cctype>
+#include <cwchar>
+#include <cwctype>
 
 // CP949 encoded constants (avoids compiler encoding issues)
-static const char* kKoreanFont  = "\xb1\xbc\xb8\xb2"; // "굴림"
-static const char* kWindowTitle = "\xbe\xd6\xbf\xe5\xc0\xc7\x20\xc7\xd1\xb0\xa1\xbf\xee\xb5\xa5\x2c\x20\xc0\xbd\xb0\xfa\x20\xbe\xe7\xc0\xc7\x20\xc5\xeb\xb0\xee\x20\x5b\xc7\xd1\xb1\xdb\xc6\xd0\xc4\xa1\x5d";
-static const char* kSaveFolder  = "HANINYOU";
+static const char*    kKoreanFont   = "\xb1\xbc\xb8\xb2"; // "굴림"
+static const char*    kWindowTitle  = "\xbe\xd6\xbf\xe5\xc0\xc7 \xc7\xd1\xb0\xa1\xbf\xee\xb5\xa5\x2c \xc0\xbd\xb0\xfa \xbe\xe7\xc0\xc7 \xc5\xeb\xb0\xee \x5b\xc7\xd1\xb1\xdb\xc6\xd0\xc4\xa1\x5d";
+static const char*    kSaveFolderA  = "HANINYOU";
+static const wchar_t* kSaveFolderW  = L"HANINYOU";
 
 // ---- 1. 원본 version.dll 프록시 (verorig.dll 우선, 없으면 SysWOW64\version.dll) ----
 static HMODULE g_realVer = nullptr;
@@ -86,11 +89,13 @@ static InlineHook g_hIsDBCS;
 static InlineHook g_hCreateFileA;
 static InlineHook g_hCreateDirA;
 static InlineHook g_hGetFileAttrA;
+static InlineHook g_hCreateFileW;
+static InlineHook g_hCreateDirW;
+static InlineHook g_hGetFileAttrW;
 
-// ---- 3. 세이브 경로 우회 도우미 (\AIL\<깨진폴더> -> \AIL\HANINYOU) ----
-static bool RedirectSavePath(const char* src, char* dst, size_t dstSize, bool ensureDir) {
+// ---- 3. 세이브 경로 우회 도우미 (ANSI / Unicode) ----
+static bool RedirectSavePathA(const char* src, char* dst, size_t dstSize, bool ensureDir) {
     if (!src || !src[0]) return false;
-    // Find "\AIL\" case-insensitively
     const char* p = src;
     const char* found = nullptr;
     while (*p) {
@@ -99,7 +104,7 @@ static bool RedirectSavePath(const char* src, char* dst, size_t dstSize, bool en
             std::tolower((unsigned char)p[2]) == 'i' &&
             std::tolower((unsigned char)p[3]) == 'l' &&
             (p[4] == '\\' || p[4] == '/')) {
-            found = p + 5; // start of game subfolder after "\AIL\"
+            found = p + 5;
             break;
         }
         ++p;
@@ -109,32 +114,73 @@ static bool RedirectSavePath(const char* src, char* dst, size_t dstSize, bool en
     const char* segEnd = found;
     while (*segEnd && *segEnd != '\\' && *segEnd != '/') ++segEnd;
 
-    // Only redirect if subfolder contains non-ASCII or '?' (mojibake Japanese folder)
     bool needsRedirect = false;
     for (const char* q = found; q < segEnd; ++q) {
         unsigned char ch = (unsigned char)*q;
-        if (ch >= 0x80 || ch == '?') {
-            needsRedirect = true;
-            break;
-        }
+        if (ch >= 0x80 || ch == '?') { needsRedirect = true; break; }
     }
     if (!needsRedirect) return false;
 
     size_t prefixLen = (size_t)(found - src);
-    size_t folderLen = std::strlen(kSaveFolder);
+    size_t folderLen = std::strlen(kSaveFolderA);
     size_t tailLen   = std::strlen(segEnd);
     if (prefixLen + folderLen + tailLen + 1 > dstSize) return false;
 
     std::memcpy(dst, src, prefixLen);
-    std::memcpy(dst + prefixLen, kSaveFolder, folderLen);
+    std::memcpy(dst + prefixLen, kSaveFolderA, folderLen);
     std::memcpy(dst + prefixLen + folderLen, segEnd, tailLen + 1);
 
     if (ensureDir) {
         char dirBuf[MAX_PATH];
         std::memcpy(dirBuf, src, prefixLen);
-        std::memcpy(dirBuf + prefixLen, kSaveFolder, folderLen);
+        std::memcpy(dirBuf + prefixLen, kSaveFolderA, folderLen);
         dirBuf[prefixLen + folderLen] = '\0';
         CreateDirectoryA(dirBuf, nullptr);
+    }
+    return true;
+}
+
+static bool RedirectSavePathW(const wchar_t* src, wchar_t* dst, size_t dstLen, bool ensureDir) {
+    if (!src || !src[0]) return false;
+    const wchar_t* p = src;
+    const wchar_t* found = nullptr;
+    while (*p) {
+        if ((p[0] == L'\\' || p[0] == L'/') &&
+            std::towlower(p[1]) == L'a' &&
+            std::towlower(p[2]) == L'i' &&
+            std::towlower(p[3]) == L'l' &&
+            (p[4] == L'\\' || p[4] == L'/')) {
+            found = p + 5;
+            break;
+        }
+        ++p;
+    }
+    if (!found) return false;
+
+    const wchar_t* segEnd = found;
+    while (*segEnd && *segEnd != L'\\' && *segEnd != L'/') ++segEnd;
+
+    bool needsRedirect = false;
+    for (const wchar_t* q = found; q < segEnd; ++q) {
+        if (*q >= 0x80 || *q == L'?') { needsRedirect = true; break; }
+    }
+    if (!needsRedirect) return false;
+
+    size_t prefixLen = (size_t)(found - src);
+    size_t folderLen = std::wcslen(kSaveFolderW);
+    size_t tailLen   = std::wcslen(segEnd);
+    if (prefixLen + folderLen + tailLen + 1 > dstLen) return false;
+
+    std::memcpy(dst, src, prefixLen * sizeof(wchar_t));
+    std::memcpy(dst + prefixLen, kSaveFolderW, folderLen * sizeof(wchar_t));
+    std::memcpy(dst + prefixLen + folderLen, segEnd, (tailLen + 1) * sizeof(wchar_t));
+
+    if (ensureDir) {
+        wchar_t dirBuf[MAX_PATH];
+        std::memcpy(dirBuf, src, prefixLen * sizeof(wchar_t));
+        std::memcpy(dirBuf + prefixLen, kSaveFolderW, folderLen * sizeof(wchar_t));
+        dirBuf[prefixLen + folderLen] = L'\0';
+        CreateDirectoryW(dirBuf, nullptr);
     }
     return true;
 }
@@ -208,7 +254,7 @@ static HANDLE WINAPI Hook_CreateFileA(
     LPCSTR fn, DWORD acc, DWORD share, LPSECURITY_ATTRIBUTES sa, DWORD disp, DWORD flags, HANDLE tmpl)
 {
     char buf[MAX_PATH];
-    bool redir = RedirectSavePath(fn, buf, sizeof(buf), true);
+    bool redir = RedirectSavePathA(fn, buf, sizeof(buf), true);
     EnterCriticalSection(&g_hCreateFileA.cs);
     g_hCreateFileA.Patch(false);
     HANDLE r = ((CreateFileA_t)g_hCreateFileA.target)(redir ? buf : fn, acc, share, sa, disp, flags, tmpl);
@@ -220,7 +266,7 @@ static HANDLE WINAPI Hook_CreateFileA(
 using CreateDirA_t = BOOL(WINAPI*)(LPCSTR,LPSECURITY_ATTRIBUTES);
 static BOOL WINAPI Hook_CreateDirA(LPCSTR path, LPSECURITY_ATTRIBUTES sa) {
     char buf[MAX_PATH];
-    bool redir = RedirectSavePath(path, buf, sizeof(buf), false);
+    bool redir = RedirectSavePathA(path, buf, sizeof(buf), false);
     EnterCriticalSection(&g_hCreateDirA.cs);
     g_hCreateDirA.Patch(false);
     BOOL r = ((CreateDirA_t)g_hCreateDirA.target)(redir ? buf : path, sa);
@@ -232,12 +278,50 @@ static BOOL WINAPI Hook_CreateDirA(LPCSTR path, LPSECURITY_ATTRIBUTES sa) {
 using GetFileAttrA_t = DWORD(WINAPI*)(LPCSTR);
 static DWORD WINAPI Hook_GetFileAttrA(LPCSTR fn) {
     char buf[MAX_PATH];
-    bool redir = RedirectSavePath(fn, buf, sizeof(buf), false);
+    bool redir = RedirectSavePathA(fn, buf, sizeof(buf), false);
     EnterCriticalSection(&g_hGetFileAttrA.cs);
     g_hGetFileAttrA.Patch(false);
     DWORD r = ((GetFileAttrA_t)g_hGetFileAttrA.target)(redir ? buf : fn);
     g_hGetFileAttrA.Patch(true);
     LeaveCriticalSection(&g_hGetFileAttrA.cs);
+    return r;
+}
+
+using CreateFileW_t = HANDLE(WINAPI*)(LPCWSTR,DWORD,DWORD,LPSECURITY_ATTRIBUTES,DWORD,DWORD,HANDLE);
+static HANDLE WINAPI Hook_CreateFileW(
+    LPCWSTR fn, DWORD acc, DWORD share, LPSECURITY_ATTRIBUTES sa, DWORD disp, DWORD flags, HANDLE tmpl)
+{
+    wchar_t buf[MAX_PATH];
+    bool redir = RedirectSavePathW(fn, buf, MAX_PATH, true);
+    EnterCriticalSection(&g_hCreateFileW.cs);
+    g_hCreateFileW.Patch(false);
+    HANDLE r = ((CreateFileW_t)g_hCreateFileW.target)(redir ? buf : fn, acc, share, sa, disp, flags, tmpl);
+    g_hCreateFileW.Patch(true);
+    LeaveCriticalSection(&g_hCreateFileW.cs);
+    return r;
+}
+
+using CreateDirW_t = BOOL(WINAPI*)(LPCWSTR,LPSECURITY_ATTRIBUTES);
+static BOOL WINAPI Hook_CreateDirW(LPCWSTR path, LPSECURITY_ATTRIBUTES sa) {
+    wchar_t buf[MAX_PATH];
+    bool redir = RedirectSavePathW(path, buf, MAX_PATH, false);
+    EnterCriticalSection(&g_hCreateDirW.cs);
+    g_hCreateDirW.Patch(false);
+    BOOL r = ((CreateDirW_t)g_hCreateDirW.target)(redir ? buf : path, sa);
+    g_hCreateDirW.Patch(true);
+    LeaveCriticalSection(&g_hCreateDirW.cs);
+    return r;
+}
+
+using GetFileAttrW_t = DWORD(WINAPI*)(LPCWSTR);
+static DWORD WINAPI Hook_GetFileAttrW(LPCWSTR fn) {
+    wchar_t buf[MAX_PATH];
+    bool redir = RedirectSavePathW(fn, buf, MAX_PATH, false);
+    EnterCriticalSection(&g_hGetFileAttrW.cs);
+    g_hGetFileAttrW.Patch(false);
+    DWORD r = ((GetFileAttrW_t)g_hGetFileAttrW.target)(redir ? buf : fn);
+    g_hGetFileAttrW.Patch(true);
+    LeaveCriticalSection(&g_hGetFileAttrW.cs);
     return r;
 }
 
@@ -262,6 +346,9 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
             if (auto p = GetProcAddress(k32, "CreateFileA"))         g_hCreateFileA.Install((void*)p, (void*)Hook_CreateFileA);
             if (auto p = GetProcAddress(k32, "CreateDirectoryA"))    g_hCreateDirA.Install((void*)p, (void*)Hook_CreateDirA);
             if (auto p = GetProcAddress(k32, "GetFileAttributesA"))  g_hGetFileAttrA.Install((void*)p, (void*)Hook_GetFileAttrA);
+            if (auto p = GetProcAddress(k32, "CreateFileW"))         g_hCreateFileW.Install((void*)p, (void*)Hook_CreateFileW);
+            if (auto p = GetProcAddress(k32, "CreateDirectoryW"))    g_hCreateDirW.Install((void*)p, (void*)Hook_CreateDirW);
+            if (auto p = GetProcAddress(k32, "GetFileAttributesW"))  g_hGetFileAttrW.Install((void*)p, (void*)Hook_GetFileAttrW);
         }
     }
     return TRUE;

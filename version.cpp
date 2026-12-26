@@ -606,4 +606,16 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
             g_hSetFileAttrW.Install((void*)GetProcAddress(k32, "SetFileAttributesW"), (void*)Hook_SetFileAttrW);
             g_hDeleteFileA.Install((void*)GetProcAddress(k32, "DeleteFileA"), (void*)Hook_DeleteFileA);
             g_hDeleteFileW.Install((void*)GetProcAddress(k32, "DeleteFileW"), (void*)Hook_DeleteFileW);
-            g_hMoveFileA.Install((void*)GetProcAddress(k3
+            g_hMoveFileA.Install((void*)GetProcAddress(k32, "MoveFileA"), (void*)Hook_MoveFileA);
+            g_hMoveFileW.Install((void*)GetProcAddress(k32, "MoveFileW"), (void*)Hook_MoveFileW);
+            g_hCopyFileA.Install((void*)GetProcAddress(k32, "CopyFileA"), (void*)Hook_CopyFileA);
+            g_hCopyFileW.Install((void*)GetProcAddress(k32, "CopyFileW"), (void*)Hook_CopyFileW);
+            g_hFindFirstA.Install((void*)GetProcAddress(k32, "FindFirstFileA"), (void*)Hook_FindFirstFileA);
+            g_hGetPrivIntA.Install((void*)GetProcAddress(k32, "GetPrivateProfileIntA"), (void*)Hook_GetPrivIntA);
+            g_hGetPrivStrA.Install((void*)GetProcAddress(k32, "GetPrivateProfileStringA"), (void*)Hook_GetPrivStrA);
+            g_hWritePrivStrA.Install((void*)GetProcAddress(k32, "WritePrivateProfileStringA"), (void*)Hook_WritePrivStrA);
+        }
+        AppendRaw("=== START ===\r\n");
+    }
+    return TRUE;
+}

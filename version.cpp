@@ -50,54 +50,142 @@ FWD_DEF(DWORD, VerInstallFileW,           (DWORD fl, LPCWSTR sf, LPCWSTR df, LPC
 FWD_DEF(DWORD, VerLanguageNameA,          (DWORD l, LPSTR b, DWORD s), (l, b, s))
 FWD_DEF(DWORD, VerLanguageNameW,          (DWORD l, LPWSTR b, DWORD s), (l, b, s))
 
-// ---- 2. 공용 인라인 후킹 ----
-struct InlineHook {
-    BYTE* target = nullptr;
-    BYTE  orig[5] = {};
-    BYTE  jmp[5] = {};
-    CRITICAL_SECTION cs;
+// ---- 2. 스레드 안전 트램폴린/핫패치 인라인 후킹 (런타임 Patch 없음) ----
+static BYTE* g_trampPool = nullptr;
+static size_t g_trampUsed = 0;
+static const size_t kTrampPoolSize = 4096;
 
-    void Install(void* fn, void* detour) {
-        if (!fn) return;
-        InitializeCriticalSection(&cs);
-        target = (BYTE*)fn;
-        DWORD oldProt;
-        VirtualProtect(target, 5, PAGE_EXECUTE_READWRITE, &oldProt);
-        memcpy(orig, target, 5);
-        jmp[0] = 0xE9;
-        DWORD rel = (DWORD)((BYTE*)detour - (target + 5));
-        memcpy(jmp + 1, &rel, 4);
-        memcpy(target, jmp, 5);
-        FlushInstructionCache(GetCurrentProcess(), target, 5);
-        VirtualProtect(target, 5, oldProt, &oldProt);
+static BYTE* AllocTrampoline(size_t need) {
+    if (!g_trampPool) {
+        g_trampPool = (BYTE*)VirtualAlloc(nullptr, kTrampPoolSize, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        if (!g_trampPool) return nullptr;
     }
+    if (g_trampUsed + need > kTrampPoolSize) return nullptr;
+    BYTE* p = g_trampPool + g_trampUsed;
+    g_trampUsed += (need + 15) & ~((size_t)15);
+    return p;
+}
 
-    void Patch(bool enable) {
-        DWORD oldProt;
-        VirtualProtect(target, 5, PAGE_EXECUTE_READWRITE, &oldProt);
-        memcpy(target, enable ? jmp : orig, 5);
-        FlushInstructionCache(GetCurrentProcess(), target, 5);
-        VirtualProtect(target, 5, oldProt, &oldProt);
+static bool IsPadByte(BYTE b) {
+    return (b == 0x90 || b == 0xCC);
+}
+
+static BYTE* ResolveForwardStub(BYTE* fn) {
+    for (int depth = 0; depth < 3 && fn; ++depth) {
+        // jmp dword ptr [abs32] (FF 25 xx xx xx xx)
+        if (fn[0] == 0xFF && fn[1] == 0x25) {
+            BYTE** pp = *(BYTE***)(fn + 2);
+            if (!pp || !*pp) break;
+            fn = *pp;
+            continue;
+        }
+        // jmp rel32 (E9 xx xx xx xx)
+        if (fn[0] == 0xE9) {
+            INT32 rel = *(INT32*)(fn + 1);
+            fn = fn + 5 + rel;
+            continue;
+        }
+        break;
+    }
+    return fn;
+}
+
+// 안전한 x86 프롤로그 길이 계산 (일반 Win32 시스템 함수용, 최소 5바이트 이상)
+static size_t CalcSafeCopyLen(const BYTE* p) {
+    size_t len = 0;
+    while (len < 5) {
+        BYTE b = p[len];
+        if (b == 0x8B && p[len + 1] == 0xFF) { len += 2; }          // mov edi, edi
+        else if (b == 0x55 || b == 0x53 || b == 0x56 || b == 0x57) { len += 1; } // push reg
+        else if (b == 0x8B && (p[len + 1] == 0xEC || p[len + 1] == 0xF4)) { len += 2; } // mov ebp,esp / esi,esp
+        else if (b == 0x89 && p[len + 1] == 0xE5) { len += 2; }     // mov ebp, esp
+        else if (b == 0x6A) { len += 2; }                           // push imm8
+        else if (b == 0x68) { len += 5; }                           // push imm32
+        else if (b == 0x83 && (p[len + 1] == 0xEC || p[len + 1] == 0xE4)) { len += 3; } // sub esp,imm8 / and esp,imm8
+        else if (b == 0x81 && p[len + 1] == 0xEC) { len += 6; }     // sub esp, imm32
+        else if (b >= 0xB8 && b <= 0xBF) { len += 5; }              // mov reg, imm32
+        else if (b == 0x64 && p[len + 1] == 0xA1) { len += 6; }     // mov eax, fs:[imm32]
+        else if (b == 0xA1) { len += 5; }                           // mov eax, [imm32]
+        else if (b == 0x90) { len += 1; }                           // nop
+        else { return 0; }
+    }
+    return len;
+}
+
+struct TrampHook {
+    void* orig = nullptr;
+
+    void Install(void* rawFn, void* detour) {
+        if (!rawFn || !detour) return;
+        BYTE* fn = ResolveForwardStub((BYTE*)rawFn);
+        if (!fn) return;
+
+        // 방법 1: Windows 표준 핫패치 프롤로그 (fn-5에 NOP/INT3 5바이트 + fn에 mov edi,edi)
+        // 런타임 패치 해제 없이 완전 락프리·스레드 안전
+        if (fn[0] == 0x8B && fn[1] == 0xFF &&
+            IsPadByte(fn[-5]) && IsPadByte(fn[-4]) && IsPadByte(fn[-3]) &&
+            IsPadByte(fn[-2]) && IsPadByte(fn[-1])) {
+            DWORD oldProt = 0;
+            if (VirtualProtect(fn - 5, 7, PAGE_EXECUTE_READWRITE, &oldProt)) {
+                fn[-5] = 0xE9;
+                INT32 rel = (INT32)((BYTE*)detour - fn);
+                memcpy(fn - 4, &rel, 4);
+                // short jmp -7 (EB F9)
+                fn[0] = 0xEB;
+                fn[1] = 0xF9;
+                FlushInstructionCache(GetCurrentProcess(), fn - 5, 7);
+                VirtualProtect(fn - 5, 7, oldProt, &oldProt);
+                orig = (void*)(fn + 2);
+                return;
+            }
+        }
+
+        // 방법 2: FF 25 [iat] 스텁이 이미 Resolve되지 않았을 때를 대비한 일반 트램폴린
+        size_t copyLen = CalcSafeCopyLen(fn);
+        if (copyLen < 5 || copyLen > 16) {
+            return; // 안전하지 않은 프롤로그는 건드리지 않음
+        }
+
+        BYTE* tramp = AllocTrampoline(copyLen + 5);
+        if (!tramp) return;
+
+        memcpy(tramp, fn, copyLen);
+        tramp[copyLen] = 0xE9;
+        INT32 backRel = (INT32)((fn + copyLen) - (tramp + copyLen + 5));
+        memcpy(tramp + copyLen + 1, &backRel, 4);
+        FlushInstructionCache(GetCurrentProcess(), tramp, copyLen + 5);
+
+        DWORD oldProt = 0;
+        if (VirtualProtect(fn, 5, PAGE_EXECUTE_READWRITE, &oldProt)) {
+            fn[0] = 0xE9;
+            INT32 rel = (INT32)((BYTE*)detour - (fn + 5));
+            memcpy(fn + 1, &rel, 4);
+            FlushInstructionCache(GetCurrentProcess(), fn, 5);
+            VirtualProtect(fn, 5, oldProt, &oldProt);
+            orig = (void*)tramp;
+        }
     }
 };
 
-static InlineHook g_hCreateFontA, g_hCreateFontIndirectA, g_hGetGlyphOutlineA;
-static InlineHook g_hTextOutA, g_hExtTextOutA, g_hDrawTextA;
-static InlineHook g_hCreateWindowExA, g_hMessageBoxA;
-static InlineHook g_hMB2WC, g_hIsDBCS;
-static InlineHook g_hCreateFileA, g_hCreateFileW;
-static InlineHook g_hCreateDirA, g_hCreateDirW;
-static InlineHook g_hGetFileAttrA, g_hGetFileAttrW;
-static InlineHook g_hSetFileAttrA, g_hSetFileAttrW;
-static InlineHook g_hDeleteFileA, g_hDeleteFileW;
-static InlineHook g_hMoveFileA, g_hMoveFileW;
-static InlineHook g_hCopyFileA, g_hCopyFileW;
-static InlineHook g_hFindFirstA;
-static InlineHook g_hGetPrivIntA, g_hGetPrivStrA, g_hWritePrivStrA;
+static TrampHook g_hCreateFontA, g_hCreateFontIndirectA, g_hGetGlyphOutlineA;
+static TrampHook g_hCreateWindowExA;
+static TrampHook g_hMB2WC, g_hIsDBCS;
+static TrampHook g_hCreateFileA, g_hCreateFileW;
+static TrampHook g_hCreateDirA, g_hCreateDirW;
+static TrampHook g_hGetFileAttrA, g_hGetFileAttrW;
+static TrampHook g_hSetFileAttrA, g_hSetFileAttrW;
+static TrampHook g_hDeleteFileA, g_hDeleteFileW;
+static TrampHook g_hMoveFileA, g_hMoveFileW;
+static TrampHook g_hCopyFileA, g_hCopyFileW;
+static TrampHook g_hFindFirstA;
+static TrampHook g_hGetPrivIntA, g_hGetPrivStrA, g_hWritePrivStrA;
 
 static WNDPROC g_origWndProc = nullptr;
 
 // ---- 3. 세이브 경로 우회 (\AIL\<깨진폴더> -> \AIL\HANINYOU) ----
+using CreateDirA_t = BOOL(WINAPI*)(LPCSTR, LPSECURITY_ATTRIBUTES);
+using CreateDirW_t = BOOL(WINAPI*)(LPCWSTR, LPSECURITY_ATTRIBUTES);
+
 static bool RedirectSavePathA(const char* src, char* dst, size_t dstSize, bool ensureDir) {
     if (!src || !src[0]) return false;
     const char* p = src;
@@ -132,7 +220,11 @@ static bool RedirectSavePathA(const char* src, char* dst, size_t dstSize, bool e
         memcpy(dirBuf, src, prefixLen);
         memcpy(dirBuf + prefixLen, kSaveFolderA, folderLen);
         dirBuf[prefixLen + folderLen] = '\0';
-        CreateDirectoryA(dirBuf, nullptr);
+        if (g_hCreateDirA.orig) {
+            ((CreateDirA_t)g_hCreateDirA.orig)(dirBuf, nullptr);
+        } else {
+            CreateDirectoryA(dirBuf, nullptr);
+        }
     }
     return true;
 }
@@ -170,12 +262,16 @@ static bool RedirectSavePathW(const wchar_t* src, wchar_t* dst, size_t dstChars,
         memcpy(dirBuf, src, prefixLen * sizeof(wchar_t));
         memcpy(dirBuf + prefixLen, kSaveFolderW, folderLen * sizeof(wchar_t));
         dirBuf[prefixLen + folderLen] = L'\0';
-        CreateDirectoryW(dirBuf, nullptr);
+        if (g_hCreateDirW.orig) {
+            ((CreateDirW_t)g_hCreateDirW.orig)(dirBuf, nullptr);
+        } else {
+            CreateDirectoryW(dirBuf, nullptr);
+        }
     }
     return true;
 }
 
-// ---- 4. 화자명 1:1 매핑 ----
+// ---- 4. 화자명 / 기호 1:1 매핑 ----
 static UINT MapSpeakerChar(UINT uChar) {
     switch (uChar) {
         case 0x8DB9: return 0xBBE7; // 沙 -> 사
@@ -227,27 +323,12 @@ static LRESULT CALLBACK Hook_WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
     return g_origWndProc ? CallWindowProcA(g_origWndProc, hwnd, msg, wp, lp) : DefWindowProcA(hwnd, msg, wp, lp);
 }
 
-using MessageBoxA_t = int(WINAPI*)(HWND,LPCSTR,LPCSTR,UINT);
-static int WINAPI Hook_MessageBoxA(HWND hWnd, LPCSTR lpText, LPCSTR lpCaption, UINT uType) {
-    EnterCriticalSection(&g_hMessageBoxA.cs);
-    g_hMessageBoxA.Patch(false);
-    int r = ((MessageBoxA_t)g_hMessageBoxA.target)(hWnd, lpText, lpCaption, uType);
-    g_hMessageBoxA.Patch(true);
-    LeaveCriticalSection(&g_hMessageBoxA.cs);
-    return r;
-}
-
-// ---- 6. 후킹 함수들 ----
+// ---- 6. 락프리 후킹 함수들 (Patch(false/true) 없음) ----
 using CreateFontA_t = HFONT(WINAPI*)(int,int,int,int,int,DWORD,DWORD,DWORD,DWORD,DWORD,DWORD,DWORD,DWORD,LPCSTR);
 static HFONT WINAPI Hook_CreateFontA(int h,int w,int esc,int ori,int wt,DWORD it,DWORD ul,DWORD so,DWORD cs,DWORD op,DWORD cp,DWORD q,DWORD pf,LPCSTR face) {
     if (cs == SHIFTJIS_CHARSET || cs == DEFAULT_CHARSET) cs = HANGEUL_CHARSET;
     if (!face || !face[0] || (unsigned char)face[0] >= 0x80) face = kKoreanFont;
-    EnterCriticalSection(&g_hCreateFontA.cs);
-    g_hCreateFontA.Patch(false);
-    HFONT r = ((CreateFontA_t)g_hCreateFontA.target)(h,w,esc,ori,wt,it,ul,so,cs,op,cp,q,pf,face);
-    g_hCreateFontA.Patch(true);
-    LeaveCriticalSection(&g_hCreateFontA.cs);
-    return r;
+    return ((CreateFontA_t)g_hCreateFontA.orig)(h,w,esc,ori,wt,it,ul,so,cs,op,cp,q,pf,face);
 }
 
 using CreateFontIndirectA_t = HFONT(WINAPI*)(const LOGFONTA*);
@@ -258,141 +339,13 @@ static HFONT WINAPI Hook_CreateFontIndirectA(const LOGFONTA* lplf) {
         if (lf.lfCharSet == SHIFTJIS_CHARSET || lf.lfCharSet == DEFAULT_CHARSET) lf.lfCharSet = HANGEUL_CHARSET;
         if (!lf.lfFaceName[0] || (unsigned char)lf.lfFaceName[0] >= 0x80) lstrcpynA(lf.lfFaceName, kKoreanFont, LF_FACESIZE);
     }
-    EnterCriticalSection(&g_hCreateFontIndirectA.cs);
-    g_hCreateFontIndirectA.Patch(false);
-    HFONT r = ((CreateFontIndirectA_t)g_hCreateFontIndirectA.target)(lplf ? &lf : nullptr);
-    g_hCreateFontIndirectA.Patch(true);
-    LeaveCriticalSection(&g_hCreateFontIndirectA.cs);
-    return r;
-}
-
-// 세이브/로드 빈 슬롯 감지용 11글자 링 버퍼 ("--/-- --:--" 직후 깨진 문구 -> "빈슬롯")
-static char g_glyphHist[12] = {};
-static int  g_emptyIdx = -1;
-static bool g_emptyStarted = false;
-
-static UINT PeekEmptySlotReplacement(UINT uChar, int idx, bool started) {
-    if (idx < 0) return uChar;
-    if (uChar == ' ' || uChar == 0x8140 || uChar == 0xA1A1) return 0x0020;
-    if (!started && (uChar >= '0' && uChar <= '9')) return uChar;
-    static const UINT kRep[3] = { 0xBAF3, 0xBDBD, 0xB7D4 }; // 빈, 슬, 롯
-    if (idx < 3) return kRep[idx];
-    return 0x0020;
-}
-
-static UINT FilterGlyphChar(UINT uChar, bool advance) {
-    // 1. 빈 슬롯 문구 상태 처리
-    if (g_emptyIdx >= 0) {
-        if ((uChar >= '0' && uChar <= '9') || uChar == '/' || uChar == ':') {
-            if (advance) { g_emptyIdx = -1; g_emptyStarted = false; }
-        } else {
-            UINT mapped = PeekEmptySlotReplacement(uChar, g_emptyIdx, g_emptyStarted);
-            if (advance) {
-                if (uChar != ' ' && uChar != 0x8140 && uChar != 0xA1A1) {
-                    g_emptyStarted = true;
-                    g_emptyIdx++;
-                    if (g_emptyIdx >= 10) { g_emptyIdx = -1; g_emptyStarted = false; }
-                }
-            }
-            return mapped;
-        }
-    }
-    // 2. "--/-- --:--" 히스토리 갱신 (반각 + 전각 Shift-JIS/CP949 기호 모두 지원)
-    if (advance) {
-        char ch = '?';
-        if (uChar >= 0x20 && uChar <= 0x7E) {
-            ch = (char)uChar;
-        } else if (uChar == 0x817C || uChar == 0x815C || uChar == 0x815D || uChar == 0x815B ||
-                   uChar == 0x849F || uChar == 0x84AA || uChar == 0xA3AD || uChar == 0xA1AA || uChar == 0xA6A1) {
-            ch = '-';
-        } else if (uChar == 0x815E || uChar == 0xA3AF) {
-            ch = '/';
-        } else if (uChar == 0x8146 || uChar == 0xA3BA) {
-            ch = ':';
-        } else if (uChar == 0x8140 || uChar == 0xA1A1) {
-            ch = ' ';
-        }
-        memmove(g_glyphHist, g_glyphHist + 1, 10);
-        g_glyphHist[10] = ch;
-        g_glyphHist[11] = '\0';
-        if (strcmp(g_glyphHist, "--/-- --:--") == 0) {
-            g_emptyIdx = 0;
-            g_emptyStarted = false;
-        }
-    }
-    return MapSpeakerChar(uChar);
+    return ((CreateFontIndirectA_t)g_hCreateFontIndirectA.orig)(lplf ? &lf : nullptr);
 }
 
 using GetGlyphOutlineA_t = DWORD(WINAPI*)(HDC,UINT,UINT,LPGLYPHMETRICS,DWORD,LPVOID,const MAT2*);
 static DWORD WINAPI Hook_GetGlyphOutlineA(HDC hdc,UINT uChar,UINT fuFormat,LPGLYPHMETRICS lpgm,DWORD cjBuffer,LPVOID pvBuffer,const MAT2* lpmat2) {
-    bool isDraw = (cjBuffer > 0 && pvBuffer != nullptr);
-    uChar = FilterGlyphChar(uChar, isDraw);
-    EnterCriticalSection(&g_hGetGlyphOutlineA.cs);
-    g_hGetGlyphOutlineA.Patch(false);
-    DWORD r = ((GetGlyphOutlineA_t)g_hGetGlyphOutlineA.target)(hdc,uChar,fuFormat,lpgm,cjBuffer,pvBuffer,lpmat2);
-    g_hGetGlyphOutlineA.Patch(true);
-    LeaveCriticalSection(&g_hGetGlyphOutlineA.cs);
-    return r;
-}
-
-
-// 세이브/로드 빈 슬롯 문구 교체 ("--/-- --:-- ..." -> "--/-- --:--  데이터 없음")
-static const char* kEmptySlotReplace = "--/-- --:--  \xb5\xa5\xc0\xcc\xc5\xcd\x20\xbe\xf8\xc0\xbd";
-static bool MaybeReplaceEmptySlot(LPCSTR src, int len, char* dst, int dstSize, int* outLen) {
-    if (!src || len <= 0) return false;
-    int copyLen = (len < 250) ? len : 250;
-    char tmp[256];
-    memcpy(tmp, src, (size_t)copyLen);
-    tmp[copyLen] = '\0';
-    if (strstr(tmp, "--/-- --:--") != nullptr) {
-        int rlen = lstrlenA(kEmptySlotReplace);
-        if (rlen < dstSize) {
-            memcpy(dst, kEmptySlotReplace, (size_t)rlen + 1);
-            if (outLen) *outLen = rlen;
-            return true;
-        }
-    }
-    return false;
-}
-
-using TextOutA_t = BOOL(WINAPI*)(HDC,int,int,LPCSTR,int);
-static BOOL WINAPI Hook_TextOutA(HDC hdc, int x, int y, LPCSTR str, int len) {
-    char buf[256];
-    int newLen = len;
-    LPCSTR use = MaybeReplaceEmptySlot(str, len, buf, sizeof(buf), &newLen) ? buf : str;
-    EnterCriticalSection(&g_hTextOutA.cs);
-    g_hTextOutA.Patch(false);
-    BOOL r = ((TextOutA_t)g_hTextOutA.target)(hdc, x, y, use, newLen);
-    g_hTextOutA.Patch(true);
-    LeaveCriticalSection(&g_hTextOutA.cs);
-    return r;
-}
-
-using ExtTextOutA_t = BOOL(WINAPI*)(HDC,int,int,UINT,const RECT*,LPCSTR,UINT,const INT*);
-static BOOL WINAPI Hook_ExtTextOutA(HDC hdc, int x, int y, UINT opts, const RECT* lprect, LPCSTR str, UINT len, const INT* lpDx) {
-    char buf[256];
-    int newLen = (int)len;
-    bool replaced = MaybeReplaceEmptySlot(str, (int)len, buf, sizeof(buf), &newLen);
-    EnterCriticalSection(&g_hExtTextOutA.cs);
-    g_hExtTextOutA.Patch(false);
-    BOOL r = ((ExtTextOutA_t)g_hExtTextOutA.target)(hdc, x, y, opts, lprect, replaced ? buf : str, replaced ? (UINT)newLen : len, replaced ? nullptr : lpDx);
-    g_hExtTextOutA.Patch(true);
-    LeaveCriticalSection(&g_hExtTextOutA.cs);
-    return r;
-}
-
-using DrawTextA_t = int(WINAPI*)(HDC,LPCSTR,int,LPRECT,UINT);
-static int WINAPI Hook_DrawTextA(HDC hdc, LPCSTR str, int len, LPRECT lprc, UINT fmt) {
-    char buf[256];
-    int actualLen = (len < 0 && str) ? lstrlenA(str) : len;
-    int newLen = len;
-    bool replaced = MaybeReplaceEmptySlot(str, actualLen, buf, sizeof(buf), &newLen);
-    EnterCriticalSection(&g_hDrawTextA.cs);
-    g_hDrawTextA.Patch(false);
-    int r = ((DrawTextA_t)g_hDrawTextA.target)(hdc, replaced ? buf : str, replaced ? newLen : len, lprc, fmt);
-    g_hDrawTextA.Patch(true);
-    LeaveCriticalSection(&g_hDrawTextA.cs);
-    return r;
+    uChar = MapSpeakerChar(uChar);
+    return ((GetGlyphOutlineA_t)g_hGetGlyphOutlineA.orig)(hdc,uChar,fuFormat,lpgm,cjBuffer,pvBuffer,lpmat2);
 }
 
 using CreateWindowExA_t = HWND(WINAPI*)(DWORD,LPCSTR,LPCSTR,DWORD,int,int,int,int,HWND,HMENU,HINSTANCE,LPVOID);
@@ -403,11 +356,7 @@ static HWND WINAPI Hook_CreateWindowExA(DWORD ex,LPCSTR cls,LPCSTR name,DWORD st
         name = kWindowTitle;
         isMain = true;
     }
-    EnterCriticalSection(&g_hCreateWindowExA.cs);
-    g_hCreateWindowExA.Patch(false);
-    HWND r = ((CreateWindowExA_t)g_hCreateWindowExA.target)(ex,cls,name,style,x,y,w,h,parent,menu,inst,param);
-    g_hCreateWindowExA.Patch(true);
-    LeaveCriticalSection(&g_hCreateWindowExA.cs);
+    HWND r = ((CreateWindowExA_t)g_hCreateWindowExA.orig)(ex,cls,name,style,x,y,w,h,parent,menu,inst,param);
     if (isMain && r && !g_origWndProc) {
         g_origWndProc = (WNDPROC)SetWindowLongPtrA(r, GWLP_WNDPROC, (LONG_PTR)Hook_WndProc);
     }
@@ -417,134 +366,79 @@ static HWND WINAPI Hook_CreateWindowExA(DWORD ex,LPCSTR cls,LPCSTR name,DWORD st
 using MB2WC_t = int(WINAPI*)(UINT,DWORD,LPCCH,int,LPWSTR,int);
 static int WINAPI Hook_MB2WC(UINT cp,DWORD fl,LPCCH src,int sl,LPWSTR dst,int dl) {
     if (cp == 932) cp = 949;
-    EnterCriticalSection(&g_hMB2WC.cs);
-    g_hMB2WC.Patch(false);
-    int r = ((MB2WC_t)g_hMB2WC.target)(cp,fl,src,sl,dst,dl);
-    g_hMB2WC.Patch(true);
-    LeaveCriticalSection(&g_hMB2WC.cs);
-    return r;
+    return ((MB2WC_t)g_hMB2WC.orig)(cp,fl,src,sl,dst,dl);
 }
 
-static BOOL WINAPI Hook_IsDBCS(BYTE c) { return (c >= 0x81 && c <= 0xFE) ? TRUE : FALSE; }
+static BOOL WINAPI Hook_IsDBCS(BYTE c) {
+    return (c >= 0x81 && c <= 0xFE) ? TRUE : FALSE;
+}
 
 using CreateFileA_t = HANDLE(WINAPI*)(LPCSTR,DWORD,DWORD,LPSECURITY_ATTRIBUTES,DWORD,DWORD,HANDLE);
 static HANDLE WINAPI Hook_CreateFileA(LPCSTR fn,DWORD acc,DWORD share,LPSECURITY_ATTRIBUTES sa,DWORD disp,DWORD flags,HANDLE tmpl) {
     char buf[MAX_PATH];
     bool redir = RedirectSavePathA(fn, buf, MAX_PATH, true);
-    EnterCriticalSection(&g_hCreateFileA.cs);
-    g_hCreateFileA.Patch(false);
-    HANDLE r = ((CreateFileA_t)g_hCreateFileA.target)(redir ? buf : fn,acc,share,sa,disp,flags,tmpl);
-    g_hCreateFileA.Patch(true);
-    LeaveCriticalSection(&g_hCreateFileA.cs);
-    return r;
+    return ((CreateFileA_t)g_hCreateFileA.orig)(redir ? buf : fn,acc,share,sa,disp,flags,tmpl);
 }
 
 using CreateFileW_t = HANDLE(WINAPI*)(LPCWSTR,DWORD,DWORD,LPSECURITY_ATTRIBUTES,DWORD,DWORD,HANDLE);
 static HANDLE WINAPI Hook_CreateFileW(LPCWSTR fn,DWORD acc,DWORD share,LPSECURITY_ATTRIBUTES sa,DWORD disp,DWORD flags,HANDLE tmpl) {
     wchar_t buf[MAX_PATH];
     bool redir = RedirectSavePathW(fn, buf, MAX_PATH, true);
-    EnterCriticalSection(&g_hCreateFileW.cs);
-    g_hCreateFileW.Patch(false);
-    HANDLE r = ((CreateFileW_t)g_hCreateFileW.target)(redir ? buf : fn,acc,share,sa,disp,flags,tmpl);
-    g_hCreateFileW.Patch(true);
-    LeaveCriticalSection(&g_hCreateFileW.cs);
-    return r;
+    return ((CreateFileW_t)g_hCreateFileW.orig)(redir ? buf : fn,acc,share,sa,disp,flags,tmpl);
 }
 
-using CreateDirA_t = BOOL(WINAPI*)(LPCSTR,LPSECURITY_ATTRIBUTES);
 static BOOL WINAPI Hook_CreateDirA(LPCSTR path,LPSECURITY_ATTRIBUTES sa) {
     char buf[MAX_PATH];
     bool redir = RedirectSavePathA(path, buf, MAX_PATH, false);
-    EnterCriticalSection(&g_hCreateDirA.cs);
-    g_hCreateDirA.Patch(false);
-    BOOL r = ((CreateDirA_t)g_hCreateDirA.target)(redir ? buf : path, sa);
-    g_hCreateDirA.Patch(true);
-    LeaveCriticalSection(&g_hCreateDirA.cs);
-    return r;
+    return ((CreateDirA_t)g_hCreateDirA.orig)(redir ? buf : path, sa);
 }
 
-using CreateDirW_t = BOOL(WINAPI*)(LPCWSTR,LPSECURITY_ATTRIBUTES);
 static BOOL WINAPI Hook_CreateDirW(LPCWSTR path,LPSECURITY_ATTRIBUTES sa) {
     wchar_t buf[MAX_PATH];
     bool redir = RedirectSavePathW(path, buf, MAX_PATH, false);
-    EnterCriticalSection(&g_hCreateDirW.cs);
-    g_hCreateDirW.Patch(false);
-    BOOL r = ((CreateDirW_t)g_hCreateDirW.target)(redir ? buf : path, sa);
-    g_hCreateDirW.Patch(true);
-    LeaveCriticalSection(&g_hCreateDirW.cs);
-    return r;
+    return ((CreateDirW_t)g_hCreateDirW.orig)(redir ? buf : path, sa);
 }
 
 using GetFileAttrA_t = DWORD(WINAPI*)(LPCSTR);
 static DWORD WINAPI Hook_GetFileAttrA(LPCSTR fn) {
     char buf[MAX_PATH];
     bool redir = RedirectSavePathA(fn, buf, MAX_PATH, false);
-    EnterCriticalSection(&g_hGetFileAttrA.cs);
-    g_hGetFileAttrA.Patch(false);
-    DWORD r = ((GetFileAttrA_t)g_hGetFileAttrA.target)(redir ? buf : fn);
-    g_hGetFileAttrA.Patch(true);
-    LeaveCriticalSection(&g_hGetFileAttrA.cs);
-    return r;
+    return ((GetFileAttrA_t)g_hGetFileAttrA.orig)(redir ? buf : fn);
 }
 
 using GetFileAttrW_t = DWORD(WINAPI*)(LPCWSTR);
 static DWORD WINAPI Hook_GetFileAttrW(LPCWSTR fn) {
     wchar_t buf[MAX_PATH];
     bool redir = RedirectSavePathW(fn, buf, MAX_PATH, false);
-    EnterCriticalSection(&g_hGetFileAttrW.cs);
-    g_hGetFileAttrW.Patch(false);
-    DWORD r = ((GetFileAttrW_t)g_hGetFileAttrW.target)(redir ? buf : fn);
-    g_hGetFileAttrW.Patch(true);
-    LeaveCriticalSection(&g_hGetFileAttrW.cs);
-    return r;
+    return ((GetFileAttrW_t)g_hGetFileAttrW.orig)(redir ? buf : fn);
 }
 
 using SetFileAttrA_t = BOOL(WINAPI*)(LPCSTR,DWORD);
 static BOOL WINAPI Hook_SetFileAttrA(LPCSTR fn,DWORD attr) {
     char buf[MAX_PATH];
     bool redir = RedirectSavePathA(fn, buf, MAX_PATH, false);
-    EnterCriticalSection(&g_hSetFileAttrA.cs);
-    g_hSetFileAttrA.Patch(false);
-    BOOL r = ((SetFileAttrA_t)g_hSetFileAttrA.target)(redir ? buf : fn, attr);
-    g_hSetFileAttrA.Patch(true);
-    LeaveCriticalSection(&g_hSetFileAttrA.cs);
-    return r;
+    return ((SetFileAttrA_t)g_hSetFileAttrA.orig)(redir ? buf : fn, attr);
 }
 
 using SetFileAttrW_t = BOOL(WINAPI*)(LPCWSTR,DWORD);
 static BOOL WINAPI Hook_SetFileAttrW(LPCWSTR fn,DWORD attr) {
     wchar_t buf[MAX_PATH];
     bool redir = RedirectSavePathW(fn, buf, MAX_PATH, false);
-    EnterCriticalSection(&g_hSetFileAttrW.cs);
-    g_hSetFileAttrW.Patch(false);
-    BOOL r = ((SetFileAttrW_t)g_hSetFileAttrW.target)(redir ? buf : fn, attr);
-    g_hSetFileAttrW.Patch(true);
-    LeaveCriticalSection(&g_hSetFileAttrW.cs);
-    return r;
+    return ((SetFileAttrW_t)g_hSetFileAttrW.orig)(redir ? buf : fn, attr);
 }
 
 using DeleteFileA_t = BOOL(WINAPI*)(LPCSTR);
 static BOOL WINAPI Hook_DeleteFileA(LPCSTR fn) {
     char buf[MAX_PATH];
     bool redir = RedirectSavePathA(fn, buf, MAX_PATH, false);
-    EnterCriticalSection(&g_hDeleteFileA.cs);
-    g_hDeleteFileA.Patch(false);
-    BOOL r = ((DeleteFileA_t)g_hDeleteFileA.target)(redir ? buf : fn);
-    g_hDeleteFileA.Patch(true);
-    LeaveCriticalSection(&g_hDeleteFileA.cs);
-    return r;
+    return ((DeleteFileA_t)g_hDeleteFileA.orig)(redir ? buf : fn);
 }
 
 using DeleteFileW_t = BOOL(WINAPI*)(LPCWSTR);
 static BOOL WINAPI Hook_DeleteFileW(LPCWSTR fn) {
     wchar_t buf[MAX_PATH];
     bool redir = RedirectSavePathW(fn, buf, MAX_PATH, false);
-    EnterCriticalSection(&g_hDeleteFileW.cs);
-    g_hDeleteFileW.Patch(false);
-    BOOL r = ((DeleteFileW_t)g_hDeleteFileW.target)(redir ? buf : fn);
-    g_hDeleteFileW.Patch(true);
-    LeaveCriticalSection(&g_hDeleteFileW.cs);
-    return r;
+    return ((DeleteFileW_t)g_hDeleteFileW.orig)(redir ? buf : fn);
 }
 
 using MoveFileA_t = BOOL(WINAPI*)(LPCSTR,LPCSTR);
@@ -552,12 +446,7 @@ static BOOL WINAPI Hook_MoveFileA(LPCSTR src,LPCSTR dst) {
     char b1[MAX_PATH], b2[MAX_PATH];
     bool r1 = RedirectSavePathA(src, b1, MAX_PATH, true);
     bool r2 = RedirectSavePathA(dst, b2, MAX_PATH, true);
-    EnterCriticalSection(&g_hMoveFileA.cs);
-    g_hMoveFileA.Patch(false);
-    BOOL r = ((MoveFileA_t)g_hMoveFileA.target)(r1 ? b1 : src, r2 ? b2 : dst);
-    g_hMoveFileA.Patch(true);
-    LeaveCriticalSection(&g_hMoveFileA.cs);
-    return r;
+    return ((MoveFileA_t)g_hMoveFileA.orig)(r1 ? b1 : src, r2 ? b2 : dst);
 }
 
 using MoveFileW_t = BOOL(WINAPI*)(LPCWSTR,LPCWSTR);
@@ -565,12 +454,7 @@ static BOOL WINAPI Hook_MoveFileW(LPCWSTR src,LPCWSTR dst) {
     wchar_t b1[MAX_PATH], b2[MAX_PATH];
     bool r1 = RedirectSavePathW(src, b1, MAX_PATH, true);
     bool r2 = RedirectSavePathW(dst, b2, MAX_PATH, true);
-    EnterCriticalSection(&g_hMoveFileW.cs);
-    g_hMoveFileW.Patch(false);
-    BOOL r = ((MoveFileW_t)g_hMoveFileW.target)(r1 ? b1 : src, r2 ? b2 : dst);
-    g_hMoveFileW.Patch(true);
-    LeaveCriticalSection(&g_hMoveFileW.cs);
-    return r;
+    return ((MoveFileW_t)g_hMoveFileW.orig)(r1 ? b1 : src, r2 ? b2 : dst);
 }
 
 using CopyFileA_t = BOOL(WINAPI*)(LPCSTR,LPCSTR,BOOL);
@@ -578,12 +462,7 @@ static BOOL WINAPI Hook_CopyFileA(LPCSTR src,LPCSTR dst,BOOL failIfExists) {
     char b1[MAX_PATH], b2[MAX_PATH];
     bool r1 = RedirectSavePathA(src, b1, MAX_PATH, false);
     bool r2 = RedirectSavePathA(dst, b2, MAX_PATH, true);
-    EnterCriticalSection(&g_hCopyFileA.cs);
-    g_hCopyFileA.Patch(false);
-    BOOL r = ((CopyFileA_t)g_hCopyFileA.target)(r1 ? b1 : src, r2 ? b2 : dst, failIfExists);
-    g_hCopyFileA.Patch(true);
-    LeaveCriticalSection(&g_hCopyFileA.cs);
-    return r;
+    return ((CopyFileA_t)g_hCopyFileA.orig)(r1 ? b1 : src, r2 ? b2 : dst, failIfExists);
 }
 
 using CopyFileW_t = BOOL(WINAPI*)(LPCWSTR,LPCWSTR,BOOL);
@@ -591,60 +470,35 @@ static BOOL WINAPI Hook_CopyFileW(LPCWSTR src,LPCWSTR dst,BOOL failIfExists) {
     wchar_t b1[MAX_PATH], b2[MAX_PATH];
     bool r1 = RedirectSavePathW(src, b1, MAX_PATH, false);
     bool r2 = RedirectSavePathW(dst, b2, MAX_PATH, true);
-    EnterCriticalSection(&g_hCopyFileW.cs);
-    g_hCopyFileW.Patch(false);
-    BOOL r = ((CopyFileW_t)g_hCopyFileW.target)(r1 ? b1 : src, r2 ? b2 : dst, failIfExists);
-    g_hCopyFileW.Patch(true);
-    LeaveCriticalSection(&g_hCopyFileW.cs);
-    return r;
+    return ((CopyFileW_t)g_hCopyFileW.orig)(r1 ? b1 : src, r2 ? b2 : dst, failIfExists);
 }
 
 using FindFirstFileA_t = HANDLE(WINAPI*)(LPCSTR,LPWIN32_FIND_DATAA);
 static HANDLE WINAPI Hook_FindFirstFileA(LPCSTR fn,LPWIN32_FIND_DATAA data) {
     char buf[MAX_PATH];
     bool redir = RedirectSavePathA(fn, buf, MAX_PATH, false);
-    EnterCriticalSection(&g_hFindFirstA.cs);
-    g_hFindFirstA.Patch(false);
-    HANDLE r = ((FindFirstFileA_t)g_hFindFirstA.target)(redir ? buf : fn, data);
-    g_hFindFirstA.Patch(true);
-    LeaveCriticalSection(&g_hFindFirstA.cs);
-    return r;
+    return ((FindFirstFileA_t)g_hFindFirstA.orig)(redir ? buf : fn, data);
 }
 
 using GetPrivIntA_t = UINT(WINAPI*)(LPCSTR,LPCSTR,INT,LPCSTR);
 static UINT WINAPI Hook_GetPrivIntA(LPCSTR app,LPCSTR key,INT defVal,LPCSTR fn) {
     char buf[MAX_PATH];
     bool redir = RedirectSavePathA(fn, buf, MAX_PATH, false);
-    EnterCriticalSection(&g_hGetPrivIntA.cs);
-    g_hGetPrivIntA.Patch(false);
-    UINT r = ((GetPrivIntA_t)g_hGetPrivIntA.target)(app,key,defVal,redir ? buf : fn);
-    g_hGetPrivIntA.Patch(true);
-    LeaveCriticalSection(&g_hGetPrivIntA.cs);
-    return r;
+    return ((GetPrivIntA_t)g_hGetPrivIntA.orig)(app,key,defVal,redir ? buf : fn);
 }
 
 using GetPrivStrA_t = DWORD(WINAPI*)(LPCSTR,LPCSTR,LPCSTR,LPSTR,DWORD,LPCSTR);
 static DWORD WINAPI Hook_GetPrivStrA(LPCSTR app,LPCSTR key,LPCSTR defVal,LPSTR ret,DWORD sz,LPCSTR fn) {
     char buf[MAX_PATH];
     bool redir = RedirectSavePathA(fn, buf, MAX_PATH, false);
-    EnterCriticalSection(&g_hGetPrivStrA.cs);
-    g_hGetPrivStrA.Patch(false);
-    DWORD r = ((GetPrivStrA_t)g_hGetPrivStrA.target)(app,key,defVal,ret,sz,redir ? buf : fn);
-    g_hGetPrivStrA.Patch(true);
-    LeaveCriticalSection(&g_hGetPrivStrA.cs);
-    return r;
+    return ((GetPrivStrA_t)g_hGetPrivStrA.orig)(app,key,defVal,ret,sz,redir ? buf : fn);
 }
 
 using WritePrivStrA_t = BOOL(WINAPI*)(LPCSTR,LPCSTR,LPCSTR,LPCSTR);
 static BOOL WINAPI Hook_WritePrivStrA(LPCSTR app,LPCSTR key,LPCSTR val,LPCSTR fn) {
     char buf[MAX_PATH];
     bool redir = RedirectSavePathA(fn, buf, MAX_PATH, true);
-    EnterCriticalSection(&g_hWritePrivStrA.cs);
-    g_hWritePrivStrA.Patch(false);
-    BOOL r = ((WritePrivStrA_t)g_hWritePrivStrA.target)(app,key,val,redir ? buf : fn);
-    g_hWritePrivStrA.Patch(true);
-    LeaveCriticalSection(&g_hWritePrivStrA.cs);
-    return r;
+    return ((WritePrivStrA_t)g_hWritePrivStrA.orig)(app,key,val,redir ? buf : fn);
 }
 
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
@@ -656,15 +510,11 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
             g_hCreateFontA.Install((void*)GetProcAddress(gdi, "CreateFontA"), (void*)Hook_CreateFontA);
             g_hCreateFontIndirectA.Install((void*)GetProcAddress(gdi, "CreateFontIndirectA"), (void*)Hook_CreateFontIndirectA);
             g_hGetGlyphOutlineA.Install((void*)GetProcAddress(gdi, "GetGlyphOutlineA"), (void*)Hook_GetGlyphOutlineA);
-            g_hTextOutA.Install((void*)GetProcAddress(gdi, "TextOutA"), (void*)Hook_TextOutA);
-            g_hExtTextOutA.Install((void*)GetProcAddress(gdi, "ExtTextOutA"), (void*)Hook_ExtTextOutA);
         }
         HMODULE u32 = GetModuleHandleA("user32.dll");
         if (!u32) u32 = LoadLibraryA("user32.dll");
         if (u32) {
             g_hCreateWindowExA.Install((void*)GetProcAddress(u32, "CreateWindowExA"), (void*)Hook_CreateWindowExA);
-            g_hMessageBoxA.Install((void*)GetProcAddress(u32, "MessageBoxA"), (void*)Hook_MessageBoxA);
-            g_hDrawTextA.Install((void*)GetProcAddress(u32, "DrawTextA"), (void*)Hook_DrawTextA);
         }
         HMODULE k32 = GetModuleHandleA("kernel32.dll");
         if (k32) {

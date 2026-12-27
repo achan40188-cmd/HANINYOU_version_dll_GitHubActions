@@ -501,9 +501,59 @@ static BOOL WINAPI Hook_WritePrivStrA(LPCSTR app,LPCSTR key,LPCSTR val,LPCSTR fn
     return ((WritePrivStrA_t)g_hWritePrivStrA.orig)(app,key,val,redir ? buf : fn);
 }
 
+// ---- 7. 0으로 나누기 예외(0xC0000094, Haninyou.exe+0x15e64) 안전 우회 ----
+static BYTE* g_exeBase = nullptr;
+static size_t CalcDivInsnLen(const BYTE* ip, bool* outIsByte, bool* outIsWord) {
+    size_t i = 0;
+    bool isWord = false;
+    if (ip[i] == 0x66) { isWord = true; ++i; }
+    BYTE op = ip[i];
+    if (op != 0xF6 && op != 0xF7) return 0;
+    ++i;
+    BYTE modrm = ip[i++];
+    BYTE reg = (modrm >> 3) & 7;
+    if (reg != 6 && reg != 7) return 0; // DIV / IDIV only
+    BYTE mod = (modrm >> 6) & 3;
+    BYTE rm  = modrm & 7;
+    if (mod != 3 && rm == 4) {
+        BYTE sib = ip[i++];
+        if (mod == 0 && (sib & 7) == 5) i += 4;
+    }
+    if (mod == 0 && rm == 5) i += 4;
+    else if (mod == 1) i += 1;
+    else if (mod == 2) i += 4;
+    if (outIsByte) *outIsByte = (op == 0xF6);
+    if (outIsWord) *outIsWord = isWord;
+    return i;
+}
+
+static LONG CALLBACK VehDivZeroHandler(PEXCEPTION_POINTERS info) {
+    if (!info || !info->ExceptionRecord || !info->ContextRecord) return EXCEPTION_CONTINUE_SEARCH;
+    if (info->ExceptionRecord->ExceptionCode != EXCEPTION_INT_DIVIDE_BY_ZERO) return EXCEPTION_CONTINUE_SEARCH;
+    if (!g_exeBase) g_exeBase = (BYTE*)GetModuleHandleA(nullptr);
+    BYTE* ip = (BYTE*)info->ContextRecord->Eip;
+    if (ip != g_exeBase + 0x15e64) return EXCEPTION_CONTINUE_SEARCH;
+    bool isByte = false, isWord = false;
+    size_t len = CalcDivInsnLen(ip, &isByte, &isWord);
+    if (len == 0) return EXCEPTION_CONTINUE_SEARCH;
+    if (isByte) {
+        info->ContextRecord->Eax &= 0xFFFF0000;
+    } else if (isWord) {
+        info->ContextRecord->Eax &= 0xFFFF0000;
+        info->ContextRecord->Edx &= 0xFFFF0000;
+    } else {
+        info->ContextRecord->Eax = 0;
+        info->ContextRecord->Edx = 0;
+    }
+    info->ContextRecord->Eip += (DWORD)len;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hModule);
+        g_exeBase = (BYTE*)GetModuleHandleA(nullptr);
+        AddVectoredExceptionHandler(1, VehDivZeroHandler);
         HMODULE gdi = GetModuleHandleA("gdi32.dll");
         if (!gdi) gdi = LoadLibraryA("gdi32.dll");
         if (gdi) {

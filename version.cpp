@@ -311,6 +311,45 @@ static UINT MapSpeakerChar(UINT uChar) {
         case 0x8174: return 0xA1B7; // 》 -> 》
         case 0x8171: return 0xA1B4; // 〈 -> 〈
         case 0x8172: return 0xA1B5; // 〉 -> 〉
+        case 0x9052: return 0xBDC9; // 審 -> 심
+        case 0x94BB: return 0xC6C7; // 判 -> 판
+        case 0x8EE5: return 0xC1D6; // 主 -> 주
+        case 0x8F97: return 0xBFA9; // 女 -> 여
+        case 0x8E71: return 0xC0DA; // 子 -> 자
+        case 0x926A: return 0xB3B2; // 男 -> 남
+        case 0x90B6: return 0xC7D0; // 生 -> 학
+        case 0x936B: return 0xBBFD; // 徒 -> 생
+        case 0x9594: return 0xBACE; // 部 -> 부
+        case 0x88F5: return 0xBFF8; // 員 -> 원
+        case 0x90AB: return 0xBCBA; // 性 -> 성
+        case 0x8BB3: return 0xB1B3; // 教 -> 교
+        case 0x8E74: return 0xBBE7; // 師 -> 사
+        case 0x9358: return 0xC1A1; // 店 -> 점
+        case 0x92B7: return 0xC0E5; // 長 -> 장
+        case 0x8FE6: return 0xBDC2; // 乗 -> 승
+        case 0x8B71: return 0xB0B4; // 客 -> 객
+        case 0x8ACF: return 0xB0FC; // 観 -> 관
+        case 0x8EE7: return 0xBCF6; // 守 -> 수
+        case 0x8C78: return 0xB0E6; // 警 -> 경
+        case 0x8AAF: return 0xB0FC; // 官 -> 관
+        case 0x9153: return 0xC0FC; // 全 -> 전
+        case 0x88E3: return 0xC0C7; // 医 -> 의
+        case 0x8CA2: return 0xB0B3; // 犬 -> 개
+        case 0x95EA: return 0xB8F0; // 母 -> 모
+        case 0x92ED: return 0xC1A6; // 弟 -> 제
+        case 0x82CC: return 0xC0C7; // の -> 의
+        case 0x8365: return 0xC5D7; // テ -> 테
+        case 0x836A: return 0xB4CF; // ニ -> 니
+        case 0x8358: return 0xBDBA; // ス -> 스
+        case 0x8148: return 0xA3BF; // ？ -> ？
+        case 0x8195: return 0xA3A6; // ＆ -> ＆
+        case 0x8250: return 0xA3B1; // １ -> １
+        case 0x8251: return 0xA3B2; // ２ -> ２
+        case 0x8252: return 0xA3B3; // ３ -> ３
+        case 0x8253: return 0xA3B4; // ４ -> ４
+        case 0x8254: return 0xA3B5; // ５ -> ５
+        case 0x8255: return 0xA3B6; // ６ -> ６
+        case 0x8256: return 0xA3B7; // ７ -> ７
         default:     return uChar;
     }
 }

@@ -188,6 +188,10 @@ static UINT MapSpeakerChar(UINT uChar) {
         case 0x979D: return 0xB8AE; // 理 -> 리
         case 0x9553: return 0xC0AF; // 百 -> 유
         case 0x8D87: return 0xB8AE; // 合 -> 리
+        case 0x88A8: return 0xBEC6; // 葵 (닲) -> 아 (1:1 한계상 첫 글자)
+        case 0x91E5: return 0xBFC0; // 大 (묈) -> 오 (大塚 -> 오츠)
+        case 0x92CB: return 0xC3F7; // 塚 (믆) -> 츠 (大塚 -> 오츠)
+        case 0x9363: return 0xB4D9; // 田 (밹) -> 다 (織田 -> 오다)
         case 0x82B3: return 0xBBE7; // さ -> 사
         case 0x82AD: return 0xC4ED; // く -> 쿠
         case 0x82E7: return 0xB6F3; // ら -> 라

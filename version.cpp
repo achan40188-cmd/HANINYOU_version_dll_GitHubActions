@@ -4,7 +4,7 @@
 
 // CP949 encoded constants (avoids compiler encoding issues)
 static const char*    kKoreanFont  = "\xb1\xbc\xb8\xb2"; // "굴림"
-static const char*    kWindowTitle = "\xbe\xd6\xbf\xe5\xc0\xc7\x20\xc7\xd1\xb0\xa1\xbf\xee\xb5\xa5\x2c\x20\xc0\xbd\xb0\xfa\x20\xbe\xe7\xc0\xc7\x20\xc5\xeb\xb0\xee\x20\x5b\xc7\xd1\xb1\xdb\xc6\xd0\xc4\xa1\x5d";
+static const char*    kWindowTitle = "\xbe\xd6\xbf\xe5\xc0\xc7\x20\xb9\xdd\xc0\xba\x2c\x20\xc0\xbd\xb0\xfa\x20\xbe\xe7\xc0\xc7\x20\xc5\xeb\xb0\xee\x7e\xc0\xbd\xbf\xe5\xc0\xba\x20\xc1\xa6\xba\xb9\x20\xbe\xc6\xb7\xa1\xbf\xa1\x7e"; // "애욕의 반은, 음과 양의 통곡~음욕은 제복 아래에~"
 static const char*    kSaveFolderA = "HANINYOU";
 static const wchar_t* kSaveFolderW = L"HANINYOU";
 
@@ -399,6 +399,14 @@ static UINT MapSpeakerChar(UINT uChar) {
         case 0x96BE: return 0xBEC6; // 明 -> 아
         case 0x96E7: return 0xBEDF; // 也 -> 야
         case 0x96F2: return 0xBEDF; // 薬 -> 야
+        case 0x8145: return 0xA1A4; // ・ -> ·
+        case 0x8265: return 0xA3C6; // Ｆ -> Ｆ
+        case 0x8268: return 0xA3C9; // Ｉ -> Ｉ
+        case 0x8272: return 0xA3D3; // Ｓ -> Ｓ
+        case 0x8360: return 0xC4A1; // チ -> 치
+        case 0x8380: return 0xB9AB; // ム -> 무
+        case 0x838C: return 0xB7B9; // レ -> 레
+        case 0x8394: return 0xBAEA; // ヴ -> 브
         default:     return uChar;
     }
 }
@@ -431,8 +439,26 @@ static HFONT WINAPI Hook_CreateFontIndirectA(const LOGFONTA* lplf) {
 }
 
 using GetGlyphOutlineA_t = DWORD(WINAPI*)(HDC,UINT,UINT,LPGLYPHMETRICS,DWORD,LPVOID,const MAT2*);
+static UINT g_prev2RawGlyph = 0;
+static UINT g_prevRawGlyph  = 0;
+static UINT g_curRawGlyph   = 0;
 static DWORD WINAPI Hook_GetGlyphOutlineA(HDC hdc,UINT uChar,UINT fuFormat,LPGLYPHMETRICS lpgm,DWORD cjBuffer,LPVOID pvBuffer,const MAT2* lpmat2) {
-    uChar = MapSpeakerChar(uChar);
+    UINT rawChar = uChar;
+    if (rawChar != g_curRawGlyph) {
+        g_prev2RawGlyph = g_prevRawGlyph;
+        g_prevRawGlyph  = g_curRawGlyph;
+        g_curRawGlyph   = rawChar;
+    }
+    // 【アナウンス】 -> 【아나운서】 (다른 단어의 ン/ス에는 영향 없음)
+    if (rawChar == 0x8345) {
+        uChar = 0xBFEE; // ウ -> 운
+    } else if (rawChar == 0x8393 && g_prevRawGlyph == 0x8345) {
+        uChar = 0xBCAD; // ン (ウ 뒤) -> 서
+    } else if (rawChar == 0x8358 && g_prevRawGlyph == 0x8393 && g_prev2RawGlyph == 0x8345) {
+        uChar = 0x20;   // ス (ウ+ン 뒤) -> 공백
+    } else {
+        uChar = MapSpeakerChar(uChar);
+    }
     return ((GetGlyphOutlineA_t)g_hGetGlyphOutlineA.orig)(hdc,uChar,fuFormat,lpgm,cjBuffer,pvBuffer,lpmat2);
 }
 

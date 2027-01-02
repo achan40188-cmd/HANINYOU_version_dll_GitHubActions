@@ -350,6 +350,55 @@ static UINT MapSpeakerChar(UINT uChar) {
         case 0x8254: return 0xA3B5; // ５ -> ５
         case 0x8255: return 0xA3B6; // ６ -> ６
         case 0x8256: return 0xA3B7; // ７ -> ７
+        case 0x815B: return 0xA1AA; // ー -> －
+        case 0x826B: return 0xA3CC; // Ｌ -> Ｌ
+        case 0x826E: return 0xA3CF; // Ｏ -> Ｏ
+        case 0x8341: return 0xBEC6; // ア -> 아
+        case 0x8343: return 0xC0CC; // イ -> 이
+        case 0x8345: return 0xBFEE; // ウ -> 운
+        case 0x834C: return 0xC5B0; // キ -> 키
+        case 0x834E: return 0xC5A9; // ク -> 크
+        case 0x8354: return 0xBBE7; // サ -> 사
+        case 0x8356: return 0xBDC3; // シ -> 시
+        case 0x835E: return 0xC5B8; // タ -> 타
+        case 0x8367: return 0xC5E4; // ト -> 토
+        case 0x8368: return 0xB5B5; // ド -> 도
+        case 0x8369: return 0xB3AA; // ナ -> 나
+        case 0x8376: return 0xC7C1; // プ -> 프
+        case 0x837D: return 0xB8B6; // マ -> 마
+        case 0x8381: return 0xB8DE; // メ -> 메
+        case 0x8383: return 0xBEDF; // ャ -> 야
+        case 0x8385: return 0xC0AF; // ュ -> 유
+        case 0x8389: return 0xB6F3; // ラ -> 라
+        case 0x838A: return 0xB8AE; // リ -> 리
+        case 0x838D: return 0xB7CE; // ロ -> 로
+        case 0x8393: return 0xA4A4; // ン -> ㄴ
+        case 0x88E7: return 0xC0B0; // 育 -> 육
+        case 0x895E: return 0xBFEE; // 運 -> 운
+        case 0x89B9: return 0xC0BD; // 音 -> 음
+        case 0x8A5F: return 0xC5B0; // 垣 -> 키
+        case 0x8A77: return 0xC7D0; // 学 -> 학
+        case 0x8AA5: return 0xC4AD; // 冠 -> 칸
+        case 0x8AC7: return 0xB0FC; // 管 -> 관
+        case 0x8B53: return 0xB1E2; // 鬼 -> 기
+        case 0x8C9A: return 0xB0D5; // 建 -> 겐
+        case 0x8D72: return 0xBEC6; // 荒 -> 아
+        case 0x8E9B: return 0xC1F6; // 寺 -> 지
+        case 0x8ED4: return 0xC2F7; // 車 -> 차
+        case 0x8EE8: return 0xBCF6; // 手 -> 수
+        case 0x8FB6: return 0xC0E5; // 掌 -> 장
+        case 0x906C: return 0xC0CE; // 人 -> 인
+        case 0x90BA: return 0xBCBA; // 声 -> 성
+        case 0x91CC: return 0xC3BC; // 体 -> 체
+        case 0x9242: return 0xB5E9; // 達 -> 들
+        case 0x9271: return 0xC4A1; // 智 -> 치
+        case 0x935D: return 0xC0FC; // 転 -> 전
+        case 0x93AA: return 0xC5E4; // 頭 -> 토
+        case 0x959B: return 0xBACE; // 副 -> 부
+        case 0x96B3: return 0xBDC3; // 無 -> 시
+        case 0x96BE: return 0xBEC6; // 明 -> 아
+        case 0x96E7: return 0xBEDF; // 也 -> 야
+        case 0x96F2: return 0xBEDF; // 薬 -> 야
         default:     return uChar;
     }
 }
